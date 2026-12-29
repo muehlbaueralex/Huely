@@ -15,6 +15,9 @@ versions = {
     "huely/config.yaml": grab("huely/config.yaml", r'^version:\s*"?([^"\n]+)"?'),
     "huely/pyproject.toml": grab("huely/pyproject.toml", r'^version = "([^"]+)"'),
     "huely/Dockerfile": grab("huely/Dockerfile", r'io\.hass\.version="([^"]+)"'),
+    "huely/frontend/package.json": grab(
+        "huely/frontend/package.json", r'"version": "([^"]+)"'
+    ),
     "CHANGELOG.md": grab("CHANGELOG.md", r"^## ([0-9.]+)"),
     "huely/CHANGELOG.md": grab("huely/CHANGELOG.md", r"^## ([0-9.]+)"),
 }

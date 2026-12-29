@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.2
+
+- Toolchain alignment only, no UI or behaviour change: pytest now
+  runs with `--strict-config --strict-markers`, the version check
+  also covers `huely/frontend/package.json`, and the ruff dev
+  dependency floor is raised to `>=0.17.8`.
+
 ## 0.2.1
 
 - Test infrastructure only, no UI or behaviour change: backend tests
