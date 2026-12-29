@@ -40,3 +40,23 @@ export function cardBackground(items){
  return `linear-gradient(145deg,${dark(.55)},${dark(.38)} 60%,${dark(.26)})`;
 }
 export const fmtKelvin=k=>`${Number(k).toLocaleString('de-DE')} K`;
+
+// Session-storage SWR hydration: paint last known rooms instantly on
+// repeat open, then revalidate immediately. Age-capped so a stale
+// snapshot never masquerades as current for long.
+export function parseCachedState(raw,now=Date.now(),maxAgeMs=600000){
+ try{const d=JSON.parse(raw);
+  if(!d||!Array.isArray(d.rooms)||!Array.isArray(d.presets)||typeof d.at!=='number')return null;
+  if(now-d.at<0||now-d.at>maxAgeMs)return null;
+  return d}catch{return null}
+}
+// Polling is only the fallback: SSE healthy + HA websocket live means
+// a 60 s safety revalidation, anything else polls every 5 s.
+export function pollDue({hidden,sseHealthy,live,now,lastPollAt}){
+ if(hidden)return false;
+ const interval=sseHealthy&&live!==false?60000:5000;
+ return now-lastPollAt>=interval;
+}
+export function haptic(){
+ try{if(typeof navigator!=='undefined')navigator.vibrate?.(8)}catch{}
+}

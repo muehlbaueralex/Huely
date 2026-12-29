@@ -1,10 +1,7 @@
 import React,{useEffect,useMemo,useRef,useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import './styles.css';
-import {Theme,defineTheme} from '@astryxdesign/core/theme';
-import {Card} from '@astryxdesign/core/Card';
-import {clamp,kelvinCss,rgbCss,hsvToRgb,rgbToHsv,colorName,cardBackground,fmtKelvin} from './logic.js';
-const theme=defineTheme({name:'huely',tokens:{'--color-accent':['#c2410c','#fb923c'],'--radius-container':'16px'}});
+import {clamp,kelvinCss,rgbCss,hsvToRgb,rgbToHsv,colorName,cardBackground,fmtKelvin,parseCachedState,pollDue,haptic} from './logic.js';
 const greeting=()=>{const h=new Date().getHours();return h<5?'Gute Nacht':h<11?'Guten Morgen':h<18?'Guten Tag':'Guten Abend'};
 async function api(path,opts){const r=await fetch(path,{headers:{'Content-Type':'application/json'},...opts});if(!r.ok)throw new Error(await r.text());return r.json()}
 const post=(path,body)=>api(path,{method:'POST',body:JSON.stringify(body||{})});
@@ -75,7 +72,7 @@ function Overview({rooms,error,loaded,onOpen,onSettings,act,toastHint}){
     const status=room.any_on
       ?`${room.on_count} von ${room.total} an · ${room.brightness_pct??0} %`
       :room.total?'Aus':'Nicht verfügbar';
-    return <Card key={room.id} className={`card${room.any_on?' on':' off'}`} padding={0}
+    return <div key={room.id} className={`card${room.any_on?' on':' off'}`}
       style={bg?{background:bg}:undefined} role="button" tabIndex={0}
       aria-label={`${room.name} öffnen, ${status}`}
       onClick={()=>onOpen(room.id)}
@@ -88,7 +85,7 @@ function Overview({rooms,error,loaded,onOpen,onSettings,act,toastHint}){
      <Slider value={room.brightness_pct??0} disabled={!room.total}
       label={`Helligkeit ${room.name}`}
       onCommit={v=>act('room-brightness',room,v)}/>
-    </Card>})}
+    </div>})}
   </section>
   {!loaded&&<p className="loading">Räume werden geladen …</p>}
   {loaded&&!rooms.length&&!error&&<p className="loading">Keine Lampen gefunden. Prüfe, ob Licht-Entitäten in Home Assistant einer Area zugeordnet sind.</p>}
@@ -182,7 +179,7 @@ function ColorScreen({light,parentName,onBack,act,toastHint}){
   return hsvToRgb(next.h,next.s,1);
  };
  const handleAngle=(hsv.h-90)*Math.PI/180;
- const hx=50+Math.cos(handleAngle)*hsv.s*46,hy=50+Math.sin(handleAngle)*hsv.s*46;
+ const hx=Math.cos(handleAngle)*hsv.s*46,hy=Math.sin(handleAngle)*hsv.s*46;
  return <main className="app">
   <header className="head">
    <button type="button" className="glass" aria-label="Zurück zum Raum" onClick={onBack}><Icon name="back" size={18}/></button>
@@ -195,7 +192,7 @@ function ColorScreen({light,parentName,onBack,act,toastHint}){
     onPointerDown={e=>{e.currentTarget.setPointerCapture(e.pointerId);pick(e)}}
     onPointerMove={e=>{if(e.buttons){const rgbNow=pick(e);const now=Date.now();if(now-(wheelRef.current._sent||0)>250){wheelRef.current._sent=now;act('light-color',light,rgbNow)}}}}
     onPointerUp={e=>act('light-color',light,pick(e))}>
-   <span className="handle" style={{left:`${hx}%`,top:`${hy}%`,background:rgbCss(rgb)}}/>
+   <span className="handle" style={{transform:`translate(-50%,-50%) translate(${hx}cqw,${hy}cqw)`,background:rgbCss(rgb)}}/>
   </div></div>
   <p className="color-name">{colorName(rgb)}</p>
   <p className="color-sub">{light.members?.length>1?'Gilt für die ganze Gruppe':'Nur diese Birne'}</p>
@@ -256,30 +253,67 @@ function Settings({presets,onClose,onSave,toastHint}){
  </main>;
 }
 
+const CACHE_KEY='huely-state-v1';
+function readCache(){
+ try{return parseCachedState(sessionStorage.getItem(CACHE_KEY))}catch{return null}
+}
 function App(){
- const [rooms,setRooms]=useState([]),[presets,setPresets]=useState([]);
+ const [cached]=useState(readCache);
+ const [rooms,setRooms]=useState(cached?.rooms||[]),[presets,setPresets]=useState(cached?.presets||[]);
  const [selected,setSelected]=useState(null),[settingsOpen,setSettingsOpen]=useState(false);
  const [colorTarget,setColorTarget]=useState(null);
- const [error,setError]=useState(''),[loaded,setLoaded]=useState(false),[toast,setToast]=useState('');
+ const [error,setError]=useState(''),[loaded,setLoaded]=useState(!!cached),[toast,setToast]=useState('');
  const toastTimer=useRef(null),failCount=useRef(0),lastActionRef=useRef(0),scheduleRefreshRef=useRef(null);
+ const sseHealthyRef=useRef(false),liveRef=useRef(true),lastPollRef=useRef(0);
  const showToast=msg=>{setToast(msg);clearTimeout(toastTimer.current);
   toastTimer.current=setTimeout(()=>setToast(''),3200)};
- // Polling resilience like Climara: silent retries with backoff, last
- // data stays, error banner only after 3 consecutive failed loads,
- // immediate reload on visibility/focus/online.
+ // Live push first: the backend streams derived state over SSE
+ // (external changes land in ~a debounce). Polling is the fallback --
+ // 5 s while SSE or the HA websocket is unhealthy, 60 s safety
+ // revalidation when healthy, immediate reload on visibility/focus/
+ // online. Silent retries with backoff, last data stays, error
+ // banner only after 3 consecutive failed loads (like Climara).
+ const applyState=d=>{
+  if(!d||!Array.isArray(d.rooms))return false;
+  if(Date.now()-lastActionRef.current<600){scheduleRefreshRef.current?.();return false}
+  liveRef.current=d.live!==false;
+  setRooms(d.rooms);setPresets(d.presets||[]);
+  failCount.current=0;setError('');setLoaded(true);
+  try{sessionStorage.setItem(CACHE_KEY,
+   JSON.stringify({at:Date.now(),rooms:d.rooms,presets:d.presets||[]}))}catch{}
+  return true};
+ const applyStateRef=useRef(applyState);applyStateRef.current=applyState;
  const load=async()=>{
+  lastPollRef.current=Date.now();
   for(let attempt=0;attempt<3;attempt++){
-   try{const d=await api('api/state');if(Date.now()-lastActionRef.current<600){scheduleRefreshRef.current?.();return}setRooms(d.rooms);setPresets(d.presets);
-    failCount.current=0;setError('');setLoaded(true);return}
+   try{const d=await api('api/state');applyState(d);return}
    catch{if(attempt<2)await new Promise(r=>setTimeout(r,1000*(attempt+1)))}}
   failCount.current+=1;
   if(failCount.current>=3)setError('Verbindung zum Licht fehlgeschlagen');
   setLoaded(true)};
- useEffect(()=>{load();const t=setInterval(()=>{if(!document.hidden)load()},5000);
-  const wake=()=>{if(!document.hidden)load()};
+ const loadRef=useRef(load);loadRef.current=load;
+ useEffect(()=>{
+  loadRef.current();
+  let events=null;
+  try{
+   events=new EventSource('api/events');
+   events.addEventListener('state',e=>{
+    sseHealthyRef.current=true;
+    try{applyStateRef.current(JSON.parse(e.data))}catch{}});
+   events.addEventListener('health',e=>{
+    try{liveRef.current=JSON.parse(e.data).live!==false}catch{}});
+   events.onopen=()=>{sseHealthyRef.current=true};
+   events.onerror=()=>{sseHealthyRef.current=false};
+  }catch{sseHealthyRef.current=false}
+  const t=setInterval(()=>{
+   if(pollDue({hidden:document.hidden,sseHealthy:sseHealthyRef.current,
+     live:liveRef.current,now:Date.now(),lastPollAt:lastPollRef.current}))
+    loadRef.current()},1000);
+  const wake=()=>{if(!document.hidden)loadRef.current()};
   document.addEventListener('visibilitychange',wake);
   window.addEventListener('focus',wake);window.addEventListener('online',wake);
-  return()=>{clearInterval(t);document.removeEventListener('visibilitychange',wake);
+  return()=>{clearInterval(t);events?.close();
+   document.removeEventListener('visibilitychange',wake);
    window.removeEventListener('focus',wake);window.removeEventListener('online',wake)}},[]);
  const room=useMemo(()=>rooms.find(r=>r.id===selected),[rooms,selected]);
  const liveColorTarget=useMemo(()=>{
@@ -351,6 +385,7 @@ function App(){
    return touched?recompute({...room,active_preset:null,fixtures}):room;
   }))};
  const act=async(kind,target,value)=>{
+  if(kind==='all-off'||kind==='preset'||kind.endsWith('-toggle'))haptic();
   if(kind!=='reload')optimistic(kind,target,value);
   try{
    if(kind==='reload'){failCount.current=0;await load();return}
@@ -384,4 +419,4 @@ function App(){
  return <Overview rooms={rooms} error={error} loaded={loaded} act={act} toastHint={toastHint}
    onOpen={setSelected} onSettings={()=>setSettingsOpen(true)}/>;
 }
-createRoot(document.getElementById('root')).render(<Theme theme={theme} mode="dark"><App/></Theme>);
+createRoot(document.getElementById('root')).render(<App/>);

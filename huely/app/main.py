@@ -6,19 +6,26 @@ setup defines the structure; Huely keeps no mapping of its own.
 """
 import asyncio
 import copy
+import gzip
+import hashlib
 import json
 import os
+import random
+import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 BASE = Path(__file__).parent
 HA_API = os.getenv("HA_API_URL", "http://supervisor/core/api")
+HA_WS_URL = os.getenv("HA_WS_URL") or (
+    HA_API.replace("http://", "ws://").replace("https://", "wss://")
+    .removesuffix("/api") + "/websocket")
 TOKEN = os.getenv("SUPERVISOR_TOKEN", "")
 OPTIONS_FILE = os.getenv("OPTIONS_FILE", "/data/options.json")
 STATE_FILE = Path(os.getenv("STATE_FILE", "/data/huely-state.json"))
@@ -139,10 +146,12 @@ MOCK_LIGHTS = [
 ]
 mock_lights = copy.deepcopy(MOCK_LIGHTS)
 
+
 # ---------------------------------------------------------------- HA access
 # One template render returns areas + every light with area, members and
-# colour capabilities. That is the clean REST route: no websocket
-# registry dance, and the payload shape is trivially fixture-testable.
+# colour capabilities (measured ~10 ms in HA for 21 lights). That stays
+# the single source of truth for state; the websocket below is only a
+# change trigger, never a second state model.
 TEMPLATE = """
 {% set ns = namespace(areas=[], lights=[]) %}
 {% for a in areas() %}
@@ -168,51 +177,55 @@ TEMPLATE = """
 
 
 _client: httpx.AsyncClient | None = None
-_cache: dict[str, Any] = {"at": 0.0, "areas": None, "lights": None}
-CACHE_TTL = 0.75  # coalesce poll + action bursts into one template render
+_kelvin_caps: dict[str, tuple[int, int]] = {}
 
 
 def _http() -> httpx.AsyncClient:
     global _client
     if _client is None or _client.is_closed:
         _client = httpx.AsyncClient(
-            timeout=10, headers={"Authorization": f"Bearer {TOKEN}"},
-            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+            timeout=httpx.Timeout(connect=3, read=8, write=5, pool=3),
+            headers={"Authorization": f"Bearer {TOKEN}"},
+            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10,
+                                keepalive_expiry=60),
         )
     return _client
 
 
-def _invalidate() -> None:
-    _cache["at"] = 0.0
+async def _ha_post(path: str, payload: dict) -> httpx.Response:
+    if not TOKEN:
+        raise HTTPException(503, "SUPERVISOR_TOKEN missing")
+    try:
+        response = await _http().post(f"{HA_API}{path}", json=payload)
+        response.raise_for_status()
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, f"Home Assistant nicht erreichbar: {exc}") from exc
+    return response
 
 
 async def ha_fetch() -> tuple[list[dict], list[dict]]:
+    """Raw areas+lights. No cache/deepcopy here: the store singleflights
+    and caches the derived, serialized result."""
     if MOCK:
-        return copy.deepcopy(MOCK_AREAS), copy.deepcopy(mock_lights)
-    if not TOKEN:
-        raise HTTPException(503, "SUPERVISOR_TOKEN missing")
-    import time
-    now = time.monotonic()
-    if _cache["lights"] is not None and now - _cache["at"] < CACHE_TTL:
-        return copy.deepcopy(_cache["areas"]), copy.deepcopy(_cache["lights"])
-    response = await _http().post(f"{HA_API}/template", json={"template": TEMPLATE})
-    response.raise_for_status()
-    data = json.loads(response.text)
-    _cache.update(at=now, areas=data.get("areas", []), lights=data.get("lights", []))
-    return copy.deepcopy(_cache["areas"]), copy.deepcopy(_cache["lights"])
+        return MOCK_AREAS, mock_lights
+    response = await _ha_post("/template", {"template": TEMPLATE})
+    try:
+        data = json.loads(response.text)
+    except ValueError as exc:
+        raise HTTPException(502, "Ungültige Antwort von Home Assistant") from exc
+    return data.get("areas", []), data.get("lights", [])
 
 
 async def ha_service(service: str, data: dict) -> None:
     """One light service call. In mock mode it mutates the mock lights
-    (groups fan out to their members, like HA)."""
+    (groups fan out to their members, like HA). Every successful
+    mutation marks the store dirty and, if SSE clients listen,
+    schedules a debounced state push."""
     if MOCK:
         _mock_service(service, data)
-        return
-    if not TOKEN:
-        raise HTTPException(503, "SUPERVISOR_TOKEN missing")
-    response = await _http().post(f"{HA_API}/services/light/{service}", json=data)
-    response.raise_for_status()
-    _invalidate()
+    else:
+        await _ha_post(f"/services/light/{service}", data)
+    schedule_flush()
 
 
 def _mock_service(service: str, data: dict) -> None:
@@ -251,6 +264,321 @@ def _as_list(value: Any) -> list:
     if value is None:
         return []
     return value if isinstance(value, list) else [value]
+
+
+def _mock_refresh_groups() -> None:
+    """HA derives group state/brightness from members; mirror that."""
+    by_id = {light["entity_id"]: light for light in mock_lights}
+    for light in mock_lights:
+        members = [by_id[m] for m in light.get("members") or [] if m in by_id]
+        if not members:
+            continue
+        if all(m["state"] in ("unavailable", "unknown") for m in members):
+            light["state"] = "unavailable"
+            light["brightness"] = None
+        elif any(m["state"] == "on" for m in members):
+            light["state"] = "on"
+            on = [m["brightness"] for m in members
+                  if m["state"] == "on" and m["brightness"]]
+            light["brightness"] = round(sum(on) / len(on)) if on else None
+            colored = next((m for m in members if m["state"] == "on" and m["rgb_color"]), None)
+            light["rgb_color"] = colored["rgb_color"] if colored else None
+        else:
+            light["state"] = "off"
+            light["brightness"] = None
+
+
+# ---------------------------------------------------------------- live push
+# One backend websocket to HA is the change trigger; browsers get the
+# derived state over SSE (GET /api/events). External changes (wall
+# switch, Hue app, HA UI) then land in ~a debounce instead of up to a
+# 5 s poll. If the websocket or SSE is unhealthy the frontend falls
+# back to 5 s polling, so push is an accelerator, never a dependency.
+CACHE_TTL = 0.75  # coalesce poll + action bursts into one template render
+HEARTBEAT_S = 15.0
+REGISTRY_EVENTS = {"entity_registry_updated", "area_registry_updated",
+                   "device_registry_updated"}
+
+
+def _sse_frame(event: str, data: bytes, frame_id: int | None = None) -> bytes:
+    head = f"id: {frame_id}\n" if frame_id is not None else ""
+    return f"{head}event: {event}\ndata: ".encode() + data + b"\n\n"
+
+
+class Hub:
+    """SSE subscribers. Broadcast never blocks: a slow client drops
+    intermediate frames and keeps only the newest."""
+
+    def __init__(self) -> None:
+        self.clients: set[asyncio.Queue] = set()
+
+    def broadcast(self, frame: bytes) -> None:
+        for queue in list(self.clients):
+            try:
+                queue.put_nowait(frame)
+            except asyncio.QueueFull:
+                while not queue.empty():
+                    queue.get_nowait()
+                queue.put_nowait(frame)
+
+
+hub = Hub()
+
+
+class Debouncer:
+    """Trailing debounce with a max wait: a burst of triggers runs fn
+    once, delay after the last trigger, but never later than max_wait
+    after the first."""
+
+    def __init__(self, fn, delay: float = 0.2, max_wait: float = 1.0) -> None:
+        self._fn = fn
+        self._delay = delay
+        self._max_wait = max_wait
+        self._task: asyncio.Task | None = None
+        self._first = 0.0
+        self._at = 0.0
+
+    def trigger(self) -> None:
+        now = time.monotonic()
+        if self._task is None or self._task.done():
+            self._first = now
+            self._at = now + self._delay
+            self._task = asyncio.get_running_loop().create_task(self._run())
+        else:
+            self._at = min(now + self._delay, self._first + self._max_wait)
+
+    async def _run(self) -> None:
+        while True:
+            wait = self._at - time.monotonic()
+            if wait <= 0:
+                break
+            await asyncio.sleep(wait)
+        self._task = None
+        await self._fn()
+
+
+class StateStore:
+    """Derived + serialized state cache. One template render serves
+    every reader (singleflight); the JSON body, its gzip form and its
+    ETag are computed once per change, not per request."""
+
+    def __init__(self) -> None:
+        self.body = b""
+        self.body_gz = b""
+        self.etag = ""
+        self.version = 0
+        self.at = 0.0
+        self.dirty = True
+        self.live = MOCK  # websocket to HA connected (mock: always)
+        self.rooms: list[dict] = []
+        self.by_id: dict[str, dict] = {}
+        self._gen = 0  # bumped on every dirty mark
+        self._task: asyncio.Task | None = None
+
+    def mark_dirty(self) -> None:
+        self.dirty = True
+        self._gen += 1
+
+    def set_live(self, live: bool) -> None:
+        if live == self.live:
+            return
+        self.live = live
+        self.mark_dirty()
+        hub.broadcast(_sse_frame("health", json.dumps({"live": live}).encode()))
+        schedule_flush()
+
+    async def refresh(self, force: bool = False) -> bool:
+        """Refresh if dirty/stale (or forced). Concurrent callers share
+        one fetch. Returns True when the serialized state changed."""
+        if not force and not self.dirty and time.monotonic() - self.at < CACHE_TTL:
+            return False
+        if self._task is None or self._task.done():
+            self._task = asyncio.get_running_loop().create_task(self._refresh_once())
+        return await asyncio.shield(self._task)
+
+    async def _refresh_once(self) -> bool:
+        gen = self._gen
+        areas, lights = await ha_fetch()
+        for light in lights:
+            _kelvin_caps[light["entity_id"]] = (
+                light.get("min_color_temp_kelvin") or 2000,
+                light.get("max_color_temp_kelvin") or 6500,
+            )
+        rooms = derive_rooms(areas, lights)
+        public = [{k: v for k, v in room.items() if k != "leaves"} for room in rooms]
+        payload = {"rooms": public, "presets": app_state["presets"],
+                   "mock": MOCK, "live": self.live}
+        body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode()
+        etag = hashlib.sha256(body).hexdigest()[:32]
+        changed = etag != self.etag
+        self.rooms = rooms
+        self.by_id = {light["entity_id"]: light for light in lights}
+        self.at = time.monotonic()  # completion time, not start
+        if self._gen == gen:
+            self.dirty = False
+        if changed:
+            self.body = body
+            self.body_gz = gzip.compress(body, 6)
+            self.etag = etag
+            self.version += 1
+        return changed
+
+
+store = StateStore()
+
+
+async def _flush() -> None:
+    try:
+        changed = await store.refresh(force=True)
+    except HTTPException:
+        return  # clients keep the last state; polling fallback covers it
+    if changed:
+        hub.broadcast(_sse_frame("state", store.body, store.version))
+
+
+_debouncer = Debouncer(_flush)
+
+
+def schedule_flush() -> None:
+    """Mark state dirty; render+broadcast only when someone listens.
+    With no SSE clients the next reader refreshes lazily."""
+    store.mark_dirty()
+    if hub.clients:
+        _debouncer.trigger()
+
+
+def backoff_delay(attempt: int, rand: float) -> float:
+    """Exponential reconnect backoff with jitter, capped at 30 s."""
+    return min(30.0, (2 ** min(attempt, 5)) * (0.5 + rand))
+
+
+def ws_event_relevant(message: dict) -> bool:
+    """True when a HA websocket message may change light state or the
+    room structure. The message is a trigger only; state itself is
+    always re-rendered from the template."""
+    event = message.get("event")
+    if not isinstance(event, dict):
+        return False
+    if event.get("event_type") in REGISTRY_EVENTS:
+        return True
+    data = event.get("data")
+    if isinstance(data, dict) and str(data.get("entity_id", "")).startswith("light."):
+        return True
+    # subscribe_entities diff: {"a": {eid: ...}, "c": {eid: ...}, "r": [eid]}
+    for key in ("a", "c"):
+        section = event.get(key)
+        if isinstance(section, dict) and any(
+                str(eid).startswith("light.") for eid in section):
+            return True
+    removed = event.get("r")
+    return isinstance(removed, list) and any(
+        str(eid).startswith("light.") for eid in removed)
+
+
+async def _ws_once() -> None:
+    import websockets
+
+    async with websockets.connect(
+            HA_WS_URL, max_size=2 ** 22, ping_interval=30, ping_timeout=10,
+            close_timeout=5) as ws:
+        await ws.recv()  # auth_required
+        await ws.send(json.dumps({"type": "auth", "access_token": TOKEN}))
+        auth = json.loads(await ws.recv())
+        if auth.get("type") != "auth_ok":
+            raise ConnectionError(f"HA websocket auth failed: {auth.get('type')}")
+        store.set_live(True)
+        schedule_flush()
+        next_id = 1
+        filtered_id = None
+
+        async def send(command: dict) -> int:
+            nonlocal next_id
+            command_id = next_id
+            next_id += 1
+            await ws.send(json.dumps({"id": command_id, **command}))
+            return command_id
+
+        # Filtered subscription first; older HA rejects the include
+        # filter, then fall back to unfiltered and filter locally.
+        filtered_id = await send(
+            {"type": "subscribe_entities", "include": {"domains": ["light"]}})
+        for event_type in sorted(REGISTRY_EVENTS):
+            await send({"type": "subscribe_events", "event_type": event_type})
+        async for raw in ws:
+            try:
+                message = json.loads(raw)
+            except ValueError:
+                continue
+            if (message.get("type") == "result" and message.get("id") == filtered_id
+                    and not message.get("success")):
+                filtered_id = None
+                await send({"type": "subscribe_entities"})
+            elif message.get("type") == "event" and ws_event_relevant(message):
+                schedule_flush()
+
+
+async def _ws_loop() -> None:
+    attempt = 0
+    while True:
+        try:
+            await _ws_once()
+            attempt = 0
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - reconnect is the handling
+            print(f"Huely: HA websocket down ({exc}), reconnecting")
+        store.set_live(False)
+        await asyncio.sleep(backoff_delay(attempt, random.random()))
+        attempt += 1
+
+
+class LatestWins:
+    """Coalesce slider bursts per key: while one call runs, only the
+    newest queued call survives; superseded callers return None when
+    the chain drains instead of sending a stale value to HA."""
+
+    def __init__(self) -> None:
+        self._running: set[str] = set()
+        self._pending: dict[str, Any] = {}
+
+    async def run(self, key: str, fn):
+        if key in self._running:
+            future = asyncio.get_running_loop().create_future()
+            old = self._pending.get(key)
+            if old is not None and not old[1].done():
+                old[1].set_result(None)
+            self._pending[key] = (fn, future)
+            return await future
+        self._running.add(key)
+        try:
+            current, future = fn, None
+            own_result, own_error = None, None
+            while True:
+                try:
+                    result, error = await current(), None
+                except Exception as exc:  # noqa: BLE001 - re-raised below
+                    result, error = None, exc
+                if future is None:
+                    own_result, own_error = result, error
+                if future is not None and not future.done():
+                    if error is not None:
+                        future.set_exception(error)
+                    else:
+                        future.set_result(result)
+                nxt = self._pending.pop(key, None)
+                if nxt is None:
+                    if own_error is not None:
+                        raise own_error
+                    return own_result
+                current, future = nxt
+        finally:
+            self._running.discard(key)
+            leftover = self._pending.pop(key, None)
+            if leftover is not None and not leftover[1].done():
+                leftover[1].set_result(None)
+
+
+coalescer = LatestWins()
 
 
 # ---------------------------------------------------------------- derivation
@@ -443,8 +771,23 @@ async def run_plan(plan: list[dict]) -> None:
         await asyncio.gather(*calls)
 
 
+
 # ---------------------------------------------------------------- API
-app = FastAPI(title="Huely")
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    _build_static_cache()
+    ws_task = None
+    if not MOCK and TOKEN:
+        ws_task = asyncio.create_task(_ws_loop())
+    yield
+    if ws_task is not None:
+        ws_task.cancel()
+    if _client is not None and not _client.is_closed:
+        await _client.aclose()
+
+
+app = FastAPI(title="Huely", docs_url=None, redoc_url=None,
+              openapi_url=None, lifespan=lifespan)
 
 
 class ToggleIn(BaseModel):
@@ -478,8 +821,8 @@ class PresetsIn(BaseModel):
 
 
 async def current_rooms() -> tuple[list[dict], dict]:
-    areas, lights = await ha_fetch()
-    return derive_rooms(areas, lights), {l["entity_id"]: l for l in lights}
+    await store.refresh()
+    return store.rooms, store.by_id
 
 
 def find_room(rooms: list[dict], room_id: str) -> dict:
@@ -489,49 +832,93 @@ def find_room(rooms: list[dict], room_id: str) -> dict:
     raise HTTPException(404, "Raum nicht gefunden")
 
 
+def _cached_response(request: Request, body: bytes, body_gz: bytes,
+                     etag: str, media_type: str, cache_control: str) -> Response:
+    headers = {"ETag": f'"{etag}"', "Cache-Control": cache_control,
+               "Vary": "Accept-Encoding"}
+    if request.headers.get("if-none-match", "").strip('"') == etag:
+        return Response(status_code=304, headers=headers)
+    if "gzip" in request.headers.get("accept-encoding", ""):
+        return Response(body_gz, media_type=media_type,
+                        headers={**headers, "Content-Encoding": "gzip"})
+    return Response(body, media_type=media_type, headers=headers)
+
+
 @app.get("/api/state")
-async def get_state():
-    rooms, _ = await current_rooms()
-    for room in rooms:
-        room.pop("leaves", None)
-    return {"rooms": rooms, "presets": app_state["presets"], "mock": MOCK}
+async def get_state(request: Request):
+    await store.refresh()
+    return _cached_response(request, store.body, store.body_gz, store.etag,
+                            "application/json", "no-cache")
+
+
+@app.get("/api/events")
+async def get_events():
+    """SSE state push: snapshot on connect, then every derived-state
+    change, heartbeat comment every 15 s so proxies/webviews and the
+    frontend can tell a live stream from a dead one."""
+    queue: asyncio.Queue = asyncio.Queue(maxsize=4)
+    hub.clients.add(queue)
+
+    async def stream():
+        try:
+            try:
+                await store.refresh()
+            except HTTPException:
+                pass  # send the last snapshot (or health) instead
+            if store.body:
+                yield _sse_frame("state", store.body, store.version)
+            else:
+                yield _sse_frame("health", json.dumps({"live": store.live}).encode())
+            while True:
+                try:
+                    yield await asyncio.wait_for(queue.get(), HEARTBEAT_S)
+                except TimeoutError:
+                    yield b": heartbeat\n\n"
+        finally:
+            hub.clients.discard(queue)
+
+    return StreamingResponse(stream(), media_type="text/event-stream", headers={
+        "Cache-Control": "no-cache", "X-Accel-Buffering": "no",
+        "Connection": "keep-alive",
+    })
 
 
 @app.post("/api/all-off")
 async def all_off():
-    rooms, by_id = await current_rooms()
-    leaves = []
-    for room in rooms:
-        for leaf in room["leaves"]:
-            if leaf not in leaves:
-                leaves.append(leaf)
-    plan = [{"entity_id": leaf, "service": "turn_off", "data": {}}
-            for leaf in leaves if by_id.get(leaf, {}).get("state") == "on"]
     async with _lock:
+        rooms, by_id = await current_rooms()
+        leaves = []
+        for room in rooms:
+            for leaf in room["leaves"]:
+                if leaf not in leaves:
+                    leaves.append(leaf)
+        plan = [{"entity_id": leaf, "service": "turn_off", "data": {}}
+                for leaf in leaves if by_id.get(leaf, {}).get("state") == "on"]
         await run_plan(plan)
     return {"ok": True, "switched": len(plan)}
 
 
 @app.post("/api/rooms/{room_id}/toggle")
 async def room_toggle(room_id: str, body: ToggleIn):
-    rooms, by_id = await current_rooms()
-    room = find_room(rooms, room_id)
-    leaves = [by_id[leaf] for leaf in room["leaves"] if leaf in by_id]
     async with _lock:
+        rooms, by_id = await current_rooms()
+        room = find_room(rooms, room_id)
+        leaves = [by_id[leaf] for leaf in room["leaves"] if leaf in by_id]
         if not body.on:
             snapshot = {
-                l["entity_id"]: {
-                    "brightness_pct": _pct(l),
-                    "kelvin": l.get("color_temp_kelvin"),
-                    "rgb": l.get("rgb_color"),
+                leaf["entity_id"]: {
+                    "brightness_pct": _pct(leaf),
+                    "kelvin": leaf.get("color_temp_kelvin"),
+                    "rgb": leaf.get("rgb_color"),
                 }
-                for l in leaves if l.get("state") == "on"
+                for leaf in leaves if leaf.get("state") == "on"
             }
             if snapshot:
                 app_state["last_room"][room_id] = snapshot
                 save_state()
-            await run_plan([{"entity_id": l["entity_id"], "service": "turn_off", "data": {}}
-                            for l in leaves if l.get("state") == "on"])
+            await run_plan([{"entity_id": leaf["entity_id"], "service": "turn_off",
+                             "data": {}}
+                            for leaf in leaves if leaf.get("state") == "on"])
         else:
             snapshot = app_state["last_room"].get(room_id) or {}
             plan = []
@@ -544,18 +931,22 @@ async def room_toggle(room_id: str, body: ToggleIn):
                     data["rgb_color"] = saved["rgb"]
                 elif saved.get("kelvin"):
                     data["color_temp_kelvin"] = saved["kelvin"]
-                plan.append({"entity_id": leaf["entity_id"], "service": "turn_on", "data": data})
+                plan.append({"entity_id": leaf["entity_id"], "service": "turn_on",
+                             "data": data})
             await run_plan(plan)
     return {"ok": True}
 
 
 @app.post("/api/rooms/{room_id}/brightness")
 async def room_brightness(room_id: str, body: BrightnessIn):
-    rooms, by_id = await current_rooms()
-    room = find_room(rooms, room_id)
-    leaves = [by_id[leaf] for leaf in room["leaves"] if leaf in by_id]
-    async with _lock:
-        await run_plan(proportional_plan(leaves, body.brightness_pct))
+    async def apply():
+        async with _lock:
+            rooms, by_id = await current_rooms()
+            room = find_room(rooms, room_id)
+            leaves = [by_id[leaf] for leaf in room["leaves"] if leaf in by_id]
+            await run_plan(proportional_plan(leaves, body.brightness_pct))
+
+    await coalescer.run(f"room-brightness:{room_id}", apply)
     return {"ok": True}
 
 
@@ -564,16 +955,16 @@ async def room_preset(room_id: str, body: PresetApplyIn):
     preset = next((p for p in app_state["presets"] if p["id"] == body.preset_id), None)
     if not preset:
         raise HTTPException(404, "Szene nicht gefunden")
-    rooms, by_id = await current_rooms()
-    room = find_room(rooms, room_id)
-    leaves = [by_id[leaf] for leaf in room["leaves"] if leaf in by_id]
-    plan, skipped = preset_plan(leaves, preset)
-    fixture_of = {}
-    for fixture in room["fixtures"]:
-        for bulb in fixture["members"]:
-            fixture_of[bulb["name"]] = fixture["name"]
-    skipped = list(dict.fromkeys(fixture_of.get(name, name) for name in skipped))
     async with _lock:
+        rooms, by_id = await current_rooms()
+        room = find_room(rooms, room_id)
+        leaves = [by_id[leaf] for leaf in room["leaves"] if leaf in by_id]
+        plan, skipped = preset_plan(leaves, preset)
+        fixture_of = {}
+        for fixture in room["fixtures"]:
+            for bulb in fixture["members"]:
+                fixture_of[bulb["name"]] = fixture["name"]
+        skipped = list(dict.fromkeys(fixture_of.get(name, name) for name in skipped))
         await run_plan(plan)
     return {"ok": True, "applied": len(plan), "skipped": skipped, "preset": preset["name"]}
 
@@ -581,48 +972,58 @@ async def room_preset(room_id: str, body: PresetApplyIn):
 @app.post("/api/lights/{entity_id}/toggle")
 async def light_toggle(entity_id: str, body: ToggleIn):
     async with _lock:
-        if body.on:
-            await ha_service("turn_on", {"entity_id": entity_id, "transition": TRANSITION})
-        else:
-            await ha_service("turn_off", {"entity_id": entity_id, "transition": TRANSITION})
+        await ha_service("turn_on" if body.on else "turn_off",
+                         {"entity_id": entity_id, "transition": TRANSITION})
     return {"ok": True}
 
 
 @app.post("/api/lights/{entity_id}/brightness")
 async def light_brightness(entity_id: str, body: BrightnessIn):
-    async with _lock:
-        if body.brightness_pct <= 0:
-            await ha_service("turn_off", {"entity_id": entity_id, "transition": TRANSITION})
-        else:
-            await ha_service("turn_on", {
-                "entity_id": entity_id, "transition": TRANSITION,
-                "brightness_pct": body.brightness_pct,
-            })
+    async def apply():
+        async with _lock:
+            if body.brightness_pct <= 0:
+                await ha_service("turn_off",
+                                 {"entity_id": entity_id, "transition": TRANSITION})
+            else:
+                await ha_service("turn_on", {
+                    "entity_id": entity_id, "transition": TRANSITION,
+                    "brightness_pct": body.brightness_pct,
+                })
+
+    await coalescer.run(f"light-brightness:{entity_id}", apply)
     return {"ok": True}
 
 
 @app.post("/api/lights/{entity_id}/color")
 async def light_color(entity_id: str, body: ColorIn):
     rgb = [max(0, min(255, int(v))) for v in body.rgb]
-    async with _lock:
-        await ha_service("turn_on", {
-            "entity_id": entity_id, "transition": TRANSITION, "rgb_color": rgb,
-        })
+
+    async def apply():
+        async with _lock:
+            await ha_service("turn_on", {
+                "entity_id": entity_id, "transition": TRANSITION, "rgb_color": rgb,
+            })
+
+    await coalescer.run(f"light-color:{entity_id}", apply)
     return {"ok": True}
 
 
 @app.post("/api/lights/{entity_id}/white")
 async def light_white(entity_id: str, body: KelvinIn):
-    _, by_id = await current_rooms()
-    light = by_id.get(entity_id, {})
-    low = light.get("min_color_temp_kelvin") or 2000
-    high = light.get("max_color_temp_kelvin") or 6500
-    kelvin = int(min(high, max(low, body.kelvin)))
-    async with _lock:
-        await ha_service("turn_on", {
-            "entity_id": entity_id, "transition": TRANSITION,
-            "color_temp_kelvin": kelvin,
-        })
+    caps = _kelvin_caps.get(entity_id)
+    if caps is None:  # capability cache miss: one refresh, then clamp
+        await store.refresh(force=True)
+        caps = _kelvin_caps.get(entity_id, (2000, 6500))
+    kelvin = int(min(caps[1], max(caps[0], body.kelvin)))
+
+    async def apply():
+        async with _lock:
+            await ha_service("turn_on", {
+                "entity_id": entity_id, "transition": TRANSITION,
+                "color_temp_kelvin": kelvin,
+            })
+
+    await coalescer.run(f"light-white:{entity_id}", apply)
     return {"ok": True, "kelvin": kelvin}
 
 
@@ -633,51 +1034,64 @@ async def put_presets(body: PresetsIn):
         for i, p in enumerate(body.presets)
     ]
     save_state()
+    schedule_flush()
     return {"ok": True, "presets": app_state["presets"]}
 
 
 # ---------------------------------------------------------------- static
+# Assets are prebuilt and committed; compress them once in memory at
+# startup (gzip level 6) instead of shipping .gz files, and serve the
+# cached bytes with immutable caching. First load drops from ~759 kB
+# to the gzipped bundle size; repeat loads are cache hits.
 STATIC = BASE / "static"
-class CachedStatic(StaticFiles):
-    def file_response(self, *args, **kwargs):
-        response = super().file_response(*args, **kwargs)
-        # Vite asset filenames are content-hashed: cache forever.
-        response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
-        return response
+_MEDIA_TYPES = {".js": "text/javascript", ".css": "text/css",
+                ".html": "text/html", ".svg": "image/svg+xml",
+                ".png": "image/png", ".json": "application/json"}
+_static_cache: dict[str, dict] = {}
 
 
-if (STATIC / "assets").exists():
-    app.mount("/assets", CachedStatic(directory=STATIC / "assets"), name="assets")
+def _build_static_cache() -> None:
+    _static_cache.clear()
+    if not STATIC.exists():
+        return
+    for path in sorted(STATIC.rglob("*")):
+        if not path.is_file():
+            continue
+        body = path.read_bytes()
+        _static_cache[path.relative_to(STATIC).as_posix()] = {
+            "body": body,
+            "body_gz": gzip.compress(body, 6),
+            "etag": hashlib.sha256(body).hexdigest()[:32],
+            "media_type": _MEDIA_TYPES.get(path.suffix, "application/octet-stream"),
+        }
+
+
+_build_static_cache()
+
+
+@app.get("/assets/{name}")
+async def asset(name: str, request: Request):
+    entry = _static_cache.get(f"assets/{name}")
+    if entry is None:
+        return JSONResponse({"detail": "Not found"}, status_code=404)
+    # Vite asset filenames are content-hashed: cache forever.
+    return _cached_response(request, entry["body"], entry["body_gz"], entry["etag"],
+                            entry["media_type"],
+                            "public, max-age=31536000, immutable")
 
 
 @app.get("/{path:path}")
-async def index(path: str):
-    target = STATIC / path
-    if path and target.is_file() and STATIC in target.resolve().parents:
-        return FileResponse(target)
-    return FileResponse(
-        STATIC / "index.html",
-        headers={"Cache-Control": "no-store"},
-    )
-
-
-def _mock_refresh_groups() -> None:
-    """HA derives group state/brightness from members; mirror that."""
-    by_id = {light["entity_id"]: light for light in mock_lights}
-    for light in mock_lights:
-        members = [by_id[m] for m in light.get("members") or [] if m in by_id]
-        if not members:
-            continue
-        if all(m["state"] in ("unavailable", "unknown") for m in members):
-            light["state"] = "unavailable"
-            light["brightness"] = None
-        elif any(m["state"] == "on" for m in members):
-            light["state"] = "on"
-            on = [m["brightness"] for m in members
-                  if m["state"] == "on" and m["brightness"]]
-            light["brightness"] = round(sum(on) / len(on)) if on else None
-            colored = next((m for m in members if m["state"] == "on" and m["rgb_color"]), None)
-            light["rgb_color"] = colored["rgb_color"] if colored else None
-        else:
-            light["state"] = "off"
-            light["brightness"] = None
+async def index(path: str, request: Request):
+    if path == "api" or path.startswith("api/") or path in (
+            "docs", "redoc", "openapi.json"):
+        return JSONResponse({"detail": "Not found"}, status_code=404)
+    entry = _static_cache.get(path) if path else None
+    if entry is not None:
+        return _cached_response(request, entry["body"], entry["body_gz"],
+                                entry["etag"], entry["media_type"],
+                                "public, max-age=31536000, immutable")
+    entry = _static_cache.get("index.html")
+    if entry is None:
+        return JSONResponse({"detail": "Frontend not built"}, status_code=503)
+    return _cached_response(request, entry["body"], entry["body_gz"], entry["etag"],
+                            entry["media_type"], "no-cache")

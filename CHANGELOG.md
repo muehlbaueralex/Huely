@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.2.0
+
+- Live instead of polling: one backend websocket to Home Assistant
+  acts as change trigger (light entities + registry updates), the
+  derived state is pushed to the browser over Server-Sent Events.
+  External changes -- wall switch, Hue app, HA UI -- now appear in
+  about a debounce (~0.2-1 s) instead of up to 5 s later. If the
+  websocket or the event stream is unhealthy, the app falls back to
+  5 s polling automatically; when healthy it only revalidates every
+  60 s and on visibility/focus.
+- Much smaller first load: the Astryx component library is dropped
+  (it contributed one card; measured -383 kB CSS, -126 kB JS,
+  visually identical), and all assets plus the state payload are
+  served gzip-compressed from an in-memory cache with ETag/304.
+  First load drops from ~759 kB to ~80 kB on the wire.
+- Repeat opens paint instantly: last known rooms hydrate from
+  session storage (age-capped, revalidated immediately) and an
+  inline skeleton shell covers the very first paint.
+- Backend: singleflight state renders (one template render serves
+  every reader), derived+serialized state cached with hash compare
+  so unchanged state is never re-pushed, slider bursts coalesce
+  latest-wins instead of queueing stale values, plans are computed
+  inside the action lock, Kelvin capability cache, split HTTP
+  timeouts with keep-alive, honest 502/503 when HA is unreachable,
+  no docs/openapi endpoints, unknown /api paths answer JSON 404.
+- Small touches: tiny haptic tick on toggles/presets where the
+  device supports it, colour-wheel handle moves via transform.
+
 ## 0.1.2
 
 - Snappy: taps and sliders now paint instantly (optimistic UI)

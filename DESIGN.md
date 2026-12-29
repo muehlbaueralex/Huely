@@ -22,13 +22,15 @@ German UI for now.
   still act on each leaf entity only once, so overlapping groups
   never double-switch a bulb.
 
-## Components: Astryx out of the box first
+## Components: plain elements, no component library (since 0.2.0)
 
-- Before building anything custom, check what `@astryxdesign/core`
-  already provides and use it (Theme, Card, ToggleButton, Slider,
-  Switch, SegmentedControl, IconButton, Popover, Toast, ...).
-- Custom-built only where Astryx has nothing or the mockup design
-  needs it (colour wheel, room cards, sliders in card gradients).
+- Astryx was dropped for Huely in 0.2.0 on measured evidence
+  (2026-12-29): it contributed exactly one Card, but cost 383 kB CSS
+  and 126 kB JS; dropping it was visually identical except the reset
+  line-height (1.43, now set on body). Climara keeps Astryx -- this
+  decision is Huely-only and does not align the two apps.
+- Build UI from plain elements + `styles.css`. A new dependency must
+  justify its wire size against the performance budget below.
 
 ## Corner radius: one radius everywhere
 
@@ -107,17 +109,26 @@ German UI for now.
   ("Entspannen angewendet · Esstisch nicht erreichbar"). No retry
   queue; the UI updates automatically when the lamp returns.
 
-## Error banner and polling
+## Error banner, live push and polling fallback
 
 - Position: below the greeting, above the actions. Smooth red
   gradient like the room cards
   (`linear-gradient(145deg,#5c0b0b,#3d0707 60%,#2a0505)`), 16 px
   radius, retry as circular glass icon button only
   (`aria-label="Erneut versuchen"`).
-- Polling resilience like Climara: silent retries with backoff,
-  last data stays on screen, banner only after 3 consecutive failed
-  loads, immediate reload on visibility/focus/online, polling
-  pauses while hidden.
+- Live push first (0.2.0): one backend websocket to HA is only a
+  change trigger (light entities + registry updates, debounced
+  200 ms / max 1 s); state itself is always re-rendered from the
+  one template and pushed over SSE (`GET /api/events`, snapshot on
+  connect, 15 s heartbeat). Never build a second state model from
+  websocket diffs.
+- Polling is the fallback, never removed: 5 s while SSE or the HA
+  websocket is unhealthy, 60 s safety revalidation when healthy,
+  immediate reload on visibility/focus/online, polling pauses while
+  hidden. Silent retries with backoff, last data stays on screen,
+  banner only after 3 consecutive failed loads (like Climara).
+- The optimistic guard stays: a pushed/fetched state within 600 ms
+  of a local action is deferred, never painted over the tap.
 
 ## Process
 
@@ -135,9 +146,22 @@ German UI for now.
   confirming state fetch happen behind it, reconciled ~0.9 s later.
   Never await a service call plus reload before showing feedback.
 - Sliders and the colour wheel commit live while dragging,
-  throttled to about 5 sends per second, trailing value always sent.
+  throttled to about 5 sends per second, trailing value always
+  sent; the backend coalesces bursts latest-wins per slider, so a
+  stale value is never queued behind a slow HA call.
 - Room actions batch identical lamp settings into one HA service
   call and dispatch distinct ones concurrently — never sequentially
-  per bulb. One shared HTTP client, short state cache for bursts.
+  per bulb. One shared HTTP client (keep-alive), singleflight state
+  renders, derived+serialized state cached with hash compare and
+  ETag/304; unchanged state is never re-pushed.
+- Wire budget: first load <= ~100 kB gzipped total (0.2.0: ~80 kB;
+  0.1.2 was 759 kB uncompressed). Assets are gzip-compressed once in
+  memory at startup and served immutable; index/state are no-cache
+  with ETag. Repeat opens hydrate from session storage (10 min age
+  cap, immediate revalidation) behind an inline skeleton shell.
+- Idle cost when push is healthy: zero state polls except the 60 s
+  safety revalidation; the backend renders state only when an SSE
+  client listens or a reader arrives (dirty flag otherwise).
 - Targets: tap feedback < 100 ms, navigation < 100 ms, slider local
-  response per frame, service dispatch < 300 ms.
+  response per frame, service dispatch < 300 ms, external change
+  visible < 1.5 s (debounce + one ~10 ms template render).
