@@ -21,6 +21,19 @@ German UI for now.
   and gets cleaned there, not worked around in the app. Room actions
   still act on each leaf entity only once, so overlapping groups
   never double-switch a bulb.
+- Hidden entities stay hidden (0.2.3): `hidden_by` user/integration
+  in HA (template `is_hidden_entity`) means Huely does not show the
+  entity. A hidden fixture disappears entirely -- not counted, not
+  switched by room actions; an area with only hidden lights gets no
+  room card. A hidden member of a visible group is a level-3 rule
+  only: it leaves the bulb list, but the fixture still shows (even
+  with that single hidden member, Küche shape -- no "1 Birnen", no
+  expand chevron) and room toggle/brightness/presets/"Alles aus"
+  still reach the hidden bulb as a leaf, because the visible
+  fixture represents it and they must never leave it behind. A
+  skipped hidden bulb is reported under its fixture's name. Visible
+  members of a hidden group become fixtures themselves. Hiding or
+  unhiding in HA applies live (registry update re-renders state).
 
 ## Components: plain elements, no component library (since 0.2.0)
 

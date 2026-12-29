@@ -27,8 +27,9 @@ def areas():
 @pytest.fixture
 def light(main):
     def make(entity_id, name, area, state="off", brightness=None, members=None,
-             modes=("color_temp",), kelvin=None, rgb=None, min_k=2000, max_k=6500):
+             modes=("color_temp",), kelvin=None, rgb=None, min_k=2000, max_k=6500,
+             hidden=False):
         return main._light(entity_id, name, area, state, brightness, members,
-                           modes, kelvin, rgb, min_k, max_k)
+                           modes, kelvin, rgb, min_k, max_k, hidden=hidden)
 
     return make

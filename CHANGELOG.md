@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.3
+
+- Hidden entities stay hidden: a light hidden in Home Assistant
+  (`hidden_by` user or integration, read via the template's
+  `is_hidden_entity`) no longer shows in Huely -- a hidden fixture
+  disappears entirely (not counted, not switched by room actions,
+  an area with only hidden lights gets no room card). A hidden
+  member of a visible group is removed from the bulb list only:
+  the fixture still shows even when the hidden bulb is its only
+  member (Küche shape, no more "1 Birnen"), and room toggle,
+  brightness, presets and "Alles aus" still reach that bulb, so
+  they never leave it behind. Visible members of a hidden group
+  become fixtures themselves. No frontend change; the mock data
+  now carries both hidden shapes.
+
 ## 0.2.2
 
 - Toolchain alignment only, no UI or behaviour change: pytest now

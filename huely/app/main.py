@@ -99,13 +99,14 @@ load_state()
 # Deterministic mock in the exact shape the HA template returns, so mock
 # mode exercises the same derivation as live mode.
 def _light(entity_id, name, area, state="off", brightness=None, members=None,
-           modes=("color_temp",), kelvin=None, rgb=None, min_k=2000, max_k=6500):
+           modes=("color_temp",), kelvin=None, rgb=None, min_k=2000, max_k=6500,
+           hidden=False):
     return {
         "entity_id": entity_id, "name": name, "area_id": area, "state": state,
         "brightness": brightness, "members": members or [],
         "supported_color_modes": list(modes), "color_temp_kelvin": kelvin,
         "rgb_color": rgb, "min_color_temp_kelvin": min_k,
-        "max_color_temp_kelvin": max_k,
+        "max_color_temp_kelvin": max_k, "hidden": hidden,
     }
 
 
@@ -138,7 +139,15 @@ MOCK_LIGHTS = [
            ["light.sofa_stehlampe", "light.sofa_deckenlampe"]),
     _light("light.sofa_stehlampe", "Sofa Stehlampe", "wohnzimmer"),
     _light("light.sofa_deckenlampe", "Sofa Deckenlampe", "wohnzimmer"),
-    _light("light.unterschranklicht", "Unterschranklicht", "kuche", "on", 102, [], ("color_temp",), 2700),
+    # Hidden in HA (hidden_by user): must never show or count in Huely.
+    _light("light.wohnzimmer_sofa_2", "Wohnzimmer Sofa 2", "wohnzimmer",
+           "on", 200, hidden=True),
+    # Visible Hue group whose only member is hidden: the fixture shows,
+    # the hidden bulb does not (level 3 only), room actions still reach it.
+    _light("light.unterschranklicht", "Unterschranklicht", "kuche", "on", 102,
+           ["light.unterschranklicht_1"], ("color_temp",), 2700),
+    _light("light.unterschranklicht_1", "Unterschranklicht 1", "kuche",
+           "on", 102, [], ("color_temp",), 2700, hidden=True),
     _light("light.ankleide_decke", "Deckenlampe", "ankleide", "on", 255, [], ("color_temp",), 3000),
     _light("light.buro_decke", "Deckenlicht", "buro"),
     _light("light.gast_decke", "Deckenlampe", "gast"),
@@ -148,10 +157,13 @@ mock_lights = copy.deepcopy(MOCK_LIGHTS)
 
 
 # ---------------------------------------------------------------- HA access
-# One template render returns areas + every light with area, members and
-# colour capabilities (measured ~10 ms in HA for 21 lights). That stays
-# the single source of truth for state; the websocket below is only a
-# change trigger, never a second state model.
+# One template render returns areas + every light with area, members,
+# colour capabilities and the entity-registry hidden flag
+# (is_hidden_entity covers hidden_by user and integration alike;
+# measured ~10 ms in HA for 21 lights). That stays the single source
+# of truth for state; the websocket below is only a change trigger,
+# never a second state model. Registry updates already trigger a
+# re-render, so hiding/unhiding an entity in HA lands live.
 TEMPLATE = """
 {% set ns = namespace(areas=[], lights=[]) %}
 {% for a in areas() %}
@@ -170,6 +182,7 @@ TEMPLATE = """
     'rgb_color': state_attr(s.entity_id, 'rgb_color'),
     'min_color_temp_kelvin': state_attr(s.entity_id, 'min_color_temp_kelvin'),
     'max_color_temp_kelvin': state_attr(s.entity_id, 'max_color_temp_kelvin'),
+    'hidden': is_hidden_entity(s.entity_id),
   }] %}
 {% endfor %}
 {{ {'areas': ns.areas, 'lights': ns.lights} | tojson }}
@@ -405,7 +418,7 @@ class StateStore:
                 light.get("max_color_temp_kelvin") or 6500,
             )
         rooms = derive_rooms(areas, lights)
-        public = [{k: v for k, v in room.items() if k != "leaves"} for room in rooms]
+        public = _public_rooms(rooms)
         payload = {"rooms": public, "presets": app_state["presets"],
                    "mock": MOCK, "live": self.live}
         body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode()
@@ -605,13 +618,33 @@ def _bulb(light: dict) -> dict:
     }
 
 
+def _public_rooms(rooms: list[dict]) -> list[dict]:
+    """Rooms as sent to the browser: internal keys (room leaves, each
+    fixture's _leaf_ids -- which may name hidden bulbs) never leave
+    the backend."""
+    return [
+        {**{k: v for k, v in room.items() if k != "leaves"},
+         "fixtures": [{k: v for k, v in fixture.items()
+                       if not k.startswith("_")}
+                      for fixture in room["fixtures"]]}
+        for room in rooms
+    ]
+
+
 def derive_rooms(areas: list[dict], lights: list[dict]) -> list[dict]:
     """Areas -> rooms, group/standalone lights -> fixtures, members -> bulbs.
 
-    A fixture is a light with members, or a standalone light that is not
-    a member of any group in the same area. Overlapping groups (a bulb
-    in two groups) are shown as HA defines them, but room actions use
-    each leaf entity only once.
+    A fixture is a visible light with members, or a visible standalone
+    light that is not a member of any visible group in the same area.
+    Hidden entities (hidden_by user or integration) never show: a
+    hidden fixture is dropped entirely, a hidden member of a visible
+    group is dropped from the bulb list (level 3) only -- the fixture
+    still shows, even when that hidden bulb is its only member, and
+    room actions still reach the hidden bulb as a leaf, because the
+    visible fixture represents it. Visible members of a hidden group
+    become fixtures themselves. Overlapping groups (a bulb in two
+    groups) are shown as HA defines them, but room actions use each
+    leaf entity only once.
     """
     by_id = {light["entity_id"]: light for light in lights}
     area_names = {area["id"]: area["name"] for area in areas}
@@ -624,26 +657,34 @@ def derive_rooms(areas: list[dict], lights: list[dict]) -> list[dict]:
     for area in areas:
         area_id = area["id"]
         in_area = [light for light in lights if light.get("area_id") == area_id]
-        if not in_area:
-            continue
         fixtures = []
         for light in in_area:
-            members = [m for m in (light.get("members") or []) if m in by_id]
+            if light.get("hidden"):
+                continue  # hidden fixture/bulb: never shown, never counted
+            member_ids = [m for m in (light.get("members") or []) if m in by_id]
             is_group = bool(light.get("members"))
             parents_here = [
                 p for p in member_of.get(light["entity_id"], set())
                 if by_id.get(p, {}).get("area_id") == area_id
+                and not by_id.get(p, {}).get("hidden")
             ]
             if not is_group and parents_here:
-                continue  # bulb of a group in this room, shown inside it
-            bulbs = [_bulb(by_id[m]) for m in members]
+                continue  # bulb of a visible group in this room, shown inside it
+            bulbs = [_bulb(by_id[m]) for m in member_ids
+                     if not by_id[m].get("hidden")]
             fixture = _bulb(light)
             fixture["members"] = bulbs
             fixture["is_group"] = is_group
+            # Room actions act on every real member, hidden ones
+            # included; without members present the fixture is its
+            # own leaf. Internal only, stripped from the payload.
+            fixture["_leaf_ids"] = member_ids or [light["entity_id"]]
             fixture["unavailable_members"] = sum(
                 1 for b in bulbs if b["state"] in ("unavailable", "unknown")
             )
             fixtures.append(fixture)
+        if not fixtures:
+            continue  # no visible lights: no room card
         fixtures.sort(key=lambda f: f["name"].lower())
 
         leaves = room_leaves(fixtures)
@@ -671,16 +712,29 @@ def derive_rooms(areas: list[dict], lights: list[dict]) -> list[dict]:
 
 
 def room_leaves(fixtures: list[dict]) -> list[str]:
-    """Unique leaf entities a room action acts on: group members when
-    present, otherwise the fixture itself. Deduplicated, so overlapping
-    groups never double-switch a bulb."""
+    """Unique leaf entities a room action acts on: every real group
+    member (hidden members of a visible fixture included -- they are
+    only hidden from the bulb list, not from room control), otherwise
+    the fixture itself. Deduplicated, so overlapping groups never
+    double-switch a bulb."""
     leaves: list[str] = []
     for fixture in fixtures:
-        targets = [b["entity_id"] for b in fixture["members"]] or [fixture["entity_id"]]
+        targets = (fixture.get("_leaf_ids")
+                   or [b["entity_id"] for b in fixture["members"]]
+                   or [fixture["entity_id"]])
         for target in targets:
             if target not in leaves:
                 leaves.append(target)
     return leaves
+
+
+def fixture_name_by_leaf(room: dict) -> dict[str, str]:
+    """Leaf entity_id -> name of the fixture that represents it, so a
+    skipped hidden bulb is reported under its fixture's name and its
+    own name never reaches the UI."""
+    return {leaf_id: fixture["name"]
+            for fixture in room["fixtures"]
+            for leaf_id in fixture.get("_leaf_ids") or [fixture["entity_id"]]}
 
 
 def active_preset(room: dict, by_id: dict, presets: list[dict]) -> str | None:
@@ -731,11 +785,12 @@ def preset_plan(leaves: list[dict], preset: dict) -> tuple[list[dict], list[str]
     """Absolute preset for every reachable leaf: brightness for all,
     Kelvin (clamped per lamp) for lamps that support colour
     temperature -- colour lamps are pulled to white. Unavailable
-    lamps are skipped and reported by name."""
+    lamps are skipped and reported by entity_id (the caller maps
+    them to fixture names, so hidden bulbs stay unnamed)."""
     plan, skipped = [], []
     for leaf in leaves:
         if leaf.get("state") in ("unavailable", "unknown"):
-            skipped.append(leaf.get("name") or leaf["entity_id"])
+            skipped.append(leaf["entity_id"])
             continue
         data: dict[str, Any] = {"brightness_pct": preset["brightness_pct"]}
         if "color_temp" in (leaf.get("supported_color_modes") or []):
@@ -959,12 +1014,10 @@ async def room_preset(room_id: str, body: PresetApplyIn):
         rooms, by_id = await current_rooms()
         room = find_room(rooms, room_id)
         leaves = [by_id[leaf] for leaf in room["leaves"] if leaf in by_id]
-        plan, skipped = preset_plan(leaves, preset)
-        fixture_of = {}
-        for fixture in room["fixtures"]:
-            for bulb in fixture["members"]:
-                fixture_of[bulb["name"]] = fixture["name"]
-        skipped = list(dict.fromkeys(fixture_of.get(name, name) for name in skipped))
+        plan, skipped_ids = preset_plan(leaves, preset)
+        fixture_of = fixture_name_by_leaf(room)
+        skipped = list(dict.fromkeys(
+            fixture_of.get(entity_id, entity_id) for entity_id in skipped_ids))
         await run_plan(plan)
     return {"ok": True, "applied": len(plan), "skipped": skipped, "preset": preset["name"]}
 

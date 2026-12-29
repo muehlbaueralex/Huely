@@ -24,6 +24,9 @@ async def test_singleflight_and_hash_compare(main, monkeypatch):
     assert store.version == 1
     assert gzip.decompress(store.body_gz) == store.body
     assert b'"leaves"' not in store.body
+    assert b"_leaf_ids" not in store.body  # internal, may name hidden bulbs
+    assert b"wohnzimmer_sofa_2" not in store.body  # hidden fixture
+    assert b"unterschranklicht_1" not in store.body  # hidden member
     # Unchanged state: no version bump, no broadcast-worthy change.
     assert not await store.refresh(force=True)
     assert store.version == 1
