@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.2
+
+- Snappy: taps and sliders now paint instantly (optimistic UI)
+  instead of waiting for Home Assistant plus a full state reload.
+  Sliders and the colour wheel send live while dragging, throttled,
+  with the final value always delivered.
+- Room actions batch lamps with identical settings into a single
+  Home Assistant service call and dispatch the rest concurrently
+  instead of sequentially per bulb; shared HTTP connection, short
+  state cache, immutable asset caching, 5 s polling.
+
 ## 0.1.1
 
 - Tighter corner radius: cards and buttons now use 16 px instead

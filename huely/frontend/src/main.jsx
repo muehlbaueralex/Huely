@@ -28,14 +28,21 @@ function Toggle({on,disabled,small,label,onChange}){
 }
 function Slider({value,disabled,label,onCommit,temp}){
  const [local,setLocal]=useState(null);
+ const lastSent=useRef(0),lastValue=useRef(null);
  const shown=local??value??0;
+ // Live feedback while dragging: commit throttled to ~5/s, trailing
+ // value always sent on release. Local thumb never waits for network.
+ const commit=(v,force)=>{
+  const now=Date.now();
+  if(!force&&(now-lastSent.current<200||v===lastValue.current))return;
+  lastSent.current=now;lastValue.current=v;onCommit(v)};
  return <input type="range" min="0" max="100" step="1" value={shown} disabled={disabled}
   aria-label={label} className={`${temp?'range tempRange':'range'}${shown<=0?' zero':''}`}
   style={{'--fill':`${shown}%`}}
   onClick={e=>e.stopPropagation()}
-  onChange={e=>setLocal(Number(e.target.value))}
-  onPointerUp={e=>{const v=Number(e.target.value);setLocal(null);onCommit(v)}}
-  onKeyUp={e=>{if(e.key.startsWith('Arrow')){const v=Number(e.target.value);setLocal(null);onCommit(v)}}}/>;
+  onChange={e=>{const v=Number(e.target.value);setLocal(v);commit(v)}}
+  onPointerUp={e=>{const v=Number(e.target.value);setLocal(null);commit(v,true)}}
+  onKeyUp={e=>{if(e.key.startsWith('Arrow')){const v=Number(e.target.value);setLocal(null);commit(v,true)}}}/>;
 }
 const unavailable=light=>light.state==='unavailable'||light.state==='unknown';
 const unavailLabel=light=>light.state==='unknown'?'Status unbekannt':'Nicht verfügbar';
@@ -186,7 +193,7 @@ function ColorScreen({light,parentName,onBack,act,toastHint}){
   <div className="wheel-wrap"><div ref={wheelRef} className="wheel" role="slider"
     aria-label={`Farbe für ${light.name}`} aria-valuetext={colorName(rgb)} tabIndex={0}
     onPointerDown={e=>{e.currentTarget.setPointerCapture(e.pointerId);pick(e)}}
-    onPointerMove={e=>{if(e.buttons)pick(e)}}
+    onPointerMove={e=>{if(e.buttons){const rgbNow=pick(e);const now=Date.now();if(now-(wheelRef.current._sent||0)>250){wheelRef.current._sent=now;act('light-color',light,rgbNow)}}}}
     onPointerUp={e=>act('light-color',light,pick(e))}>
    <span className="handle" style={{left:`${hx}%`,top:`${hy}%`,background:rgbCss(rgb)}}/>
   </div></div>
@@ -254,7 +261,7 @@ function App(){
  const [selected,setSelected]=useState(null),[settingsOpen,setSettingsOpen]=useState(false);
  const [colorTarget,setColorTarget]=useState(null);
  const [error,setError]=useState(''),[loaded,setLoaded]=useState(false),[toast,setToast]=useState('');
- const toastTimer=useRef(null),failCount=useRef(0);
+ const toastTimer=useRef(null),failCount=useRef(0),lastActionRef=useRef(0),scheduleRefreshRef=useRef(null);
  const showToast=msg=>{setToast(msg);clearTimeout(toastTimer.current);
   toastTimer.current=setTimeout(()=>setToast(''),3200)};
  // Polling resilience like Climara: silent retries with backoff, last
@@ -262,13 +269,13 @@ function App(){
  // immediate reload on visibility/focus/online.
  const load=async()=>{
   for(let attempt=0;attempt<3;attempt++){
-   try{const d=await api('api/state');setRooms(d.rooms);setPresets(d.presets);
+   try{const d=await api('api/state');if(Date.now()-lastActionRef.current<600){scheduleRefreshRef.current?.();return}setRooms(d.rooms);setPresets(d.presets);
     failCount.current=0;setError('');setLoaded(true);return}
    catch{if(attempt<2)await new Promise(r=>setTimeout(r,1000*(attempt+1)))}}
   failCount.current+=1;
   if(failCount.current>=3)setError('Verbindung zum Licht fehlgeschlagen');
   setLoaded(true)};
- useEffect(()=>{load();const t=setInterval(()=>{if(!document.hidden)load()},10000);
+ useEffect(()=>{load();const t=setInterval(()=>{if(!document.hidden)load()},5000);
   const wake=()=>{if(!document.hidden)load()};
   document.addEventListener('visibilitychange',wake);
   window.addEventListener('focus',wake);window.addEventListener('online',wake);
@@ -284,7 +291,67 @@ function App(){
   }
   return colorTarget;
  },[colorTarget,room]);
+ const refreshTimer=useRef(null);
+ const scheduleRefresh=()=>{clearTimeout(refreshTimer.current);
+  refreshTimer.current=setTimeout(load,900)};scheduleRefreshRef.current=scheduleRefresh;
+ // Optimistic UI: the tap paints immediately (<1 frame), network and
+ // the confirming state fetch happen behind it. A scheduled refresh
+ // reconciles with HA truth ~0.9 s later; polling covers the rest.
+ const patchLight=(light,patch)=>unavailable(light)?light:{...light,...patch,
+   members:light.members?.map(m=>unavailable(m)?m:{...m,...patch})};
+ const recompute=room=>{
+   const reach=room.fixtures.filter(f=>!unavailable(f));
+   const on=reach.filter(f=>f.state==='on');
+   const pcts=on.map(f=>f.brightness_pct).filter(v=>v!=null);
+   return {...room,any_on:on.length>0,on_count:on.length,total:reach.length,
+     brightness_pct:pcts.length?Math.round(pcts.reduce((a,b)=>a+b,0)/pcts.length):null}};
+ const optimistic=(kind,target,value)=>{
+  lastActionRef.current=Date.now();
+  setRooms(prev=>prev.map(room=>{
+   if(kind==='all-off')return recompute({...room,active_preset:null,
+     fixtures:room.fixtures.map(f=>patchLight(f,{state:'off',brightness_pct:null}))});
+   if(kind.startsWith('room-')||kind==='preset'){
+     if(room.id!==target.id)return room;
+     if(kind==='room-toggle')return recompute({...room,active_preset:null,
+       fixtures:room.fixtures.map(f=>patchLight(f,value
+         ?{state:'on',brightness_pct:f.brightness_pct??70}
+         :{state:'off',brightness_pct:null}))});
+     if(kind==='preset')return recompute({...room,active_preset:value.id,
+       fixtures:room.fixtures.map(f=>patchLight(f,{state:'on',
+         brightness_pct:value.brightness_pct,kelvin:value.kelvin,rgb:null}))});
+     // room-brightness: proportional, like the backend plan
+     const on=room.fixtures.filter(f=>f.state==='on'&&f.brightness_pct);
+     const avg=on.length?on.reduce((a,f)=>a+f.brightness_pct,0)/on.length:0;
+     const factor=avg?value/avg:1;
+     return recompute({...room,active_preset:null,fixtures:room.fixtures.map(f=>{
+       if(unavailable(f))return f;
+       if(value<=0)return patchLight(f,{state:'off',brightness_pct:null});
+       if(!on.length)return patchLight(f,{state:'on',brightness_pct:value});
+       if(f.state!=='on')return f;
+       return patchLight(f,{brightness_pct:Math.max(1,Math.min(100,Math.round(f.brightness_pct*factor)))})})});
+   }
+   // single light / bulb
+   let touched=false;
+   const fixtures=room.fixtures.map(f=>{
+     const apply=light=>{
+       if(light.entity_id!==target.entity_id)return light;
+       touched=true;
+       if(kind==='light-toggle')return patchLight(light,value
+         ?{state:'on',brightness_pct:light.brightness_pct??70}:{state:'off',brightness_pct:null});
+       if(kind==='light-brightness')return patchLight(light,value<=0
+         ?{state:'off',brightness_pct:null}:{state:'on',brightness_pct:value});
+       if(kind==='light-color')return patchLight(light,{state:'on',rgb:value,kelvin:null});
+       if(kind==='light-white')return patchLight(light,{state:'on',kelvin:value,rgb:null});
+       return light};
+     const next=apply(f);
+     if(next!==f)return next;
+     if(f.members?.some(m=>m.entity_id===target.entity_id))
+       return {...f,members:f.members.map(apply)};
+     return f});
+   return touched?recompute({...room,active_preset:null,fixtures}):room;
+  }))};
  const act=async(kind,target,value)=>{
+  if(kind!=='reload')optimistic(kind,target,value);
   try{
    if(kind==='reload'){failCount.current=0;await load();return}
    if(kind==='all-off'){await post('api/all-off');showToast('Alles aus')}
@@ -299,8 +366,8 @@ function App(){
    else if(kind==='light-brightness')await post(`api/lights/${target.entity_id}/brightness`,{brightness_pct:value});
    else if(kind==='light-color')await post(`api/lights/${target.entity_id}/color`,{rgb:value});
    else if(kind==='light-white')await post(`api/lights/${target.entity_id}/white`,{kelvin:value});
-   await load();
-  }catch{showToast('Aktion fehlgeschlagen');load()}
+   scheduleRefresh();
+  }catch{showToast('Aktion fehlgeschlagen');scheduleRefresh()}
  };
  const savePresets=async next=>{
   try{const d=await api('api/presets',{method:'PUT',body:JSON.stringify({presets:next})});

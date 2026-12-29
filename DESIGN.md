@@ -128,3 +128,16 @@ German UI for now.
 - Conventional Commits directly on `main`; keep `CHANGELOG.md` and
   `huely/CHANGELOG.md` identical and in sync with every version
   bump; `scripts/check_version.py` guards the version everywhere.
+
+## Performance: snappy or it is broken
+
+- A tap paints in the same frame (optimistic UI); network and the
+  confirming state fetch happen behind it, reconciled ~0.9 s later.
+  Never await a service call plus reload before showing feedback.
+- Sliders and the colour wheel commit live while dragging,
+  throttled to about 5 sends per second, trailing value always sent.
+- Room actions batch identical lamp settings into one HA service
+  call and dispatch distinct ones concurrently — never sequentially
+  per bulb. One shared HTTP client, short state cache for bursts.
+- Targets: tap feedback < 100 ms, navigation < 100 ms, slider local
+  response per frame, service dispatch < 300 ms.

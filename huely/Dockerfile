@@ -26,6 +26,6 @@ LABEL \
   io.hass.name="Huely" \
   io.hass.description="Elegant light control for Home Assistant" \
   io.hass.type="app" \
-  io.hass.version="0.1.1" \
+  io.hass.version="0.1.2" \
   io.hass.arch="aarch64|amd64"
 EXPOSE 8099

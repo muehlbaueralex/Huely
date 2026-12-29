@@ -142,5 +142,23 @@ class StateTest(unittest.TestCase):
         self.assertEqual(living["brightness_pct"], 40)
 
 
+class BatchTest(unittest.TestCase):
+    def test_preset_batches_to_few_calls(self):
+        leaves = [light(f"light.{i}", f"L{i}", "living", "on", 102)
+                  for i in range(8)]
+        plan, _ = main.preset_plan(leaves, main.DEFAULT_PRESETS[1])
+        batched = main.batch_plan(plan)
+        self.assertEqual(len(batched), 1)  # 8 lamps, identical data, 1 call
+        self.assertEqual(len(batched[0]["entity_id"]), 8)
+
+    def test_distinct_brightness_stays_separate(self):
+        plan = [{"entity_id": "light.a", "service": "turn_on",
+                 "data": {"brightness_pct": 40}},
+                {"entity_id": "light.b", "service": "turn_on",
+                 "data": {"brightness_pct": 80}},
+                {"entity_id": "light.c", "service": "turn_off", "data": {}}]
+        self.assertEqual(len(main.batch_plan(plan)), 3)
+
+
 if __name__ == "__main__":
     unittest.main()

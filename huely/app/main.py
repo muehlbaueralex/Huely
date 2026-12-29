@@ -22,7 +22,7 @@ HA_API = os.getenv("HA_API_URL", "http://supervisor/core/api")
 TOKEN = os.getenv("SUPERVISOR_TOKEN", "")
 OPTIONS_FILE = os.getenv("OPTIONS_FILE", "/data/options.json")
 STATE_FILE = Path(os.getenv("STATE_FILE", "/data/huely-state.json"))
-TRANSITION = 0.4
+TRANSITION = 0.25
 
 COLOR_MODES = {"hs", "rgb", "rgbw", "rgbww", "xy"}
 DEFAULT_PRESETS = [
@@ -167,20 +167,39 @@ TEMPLATE = """
 """.strip()
 
 
+_client: httpx.AsyncClient | None = None
+_cache: dict[str, Any] = {"at": 0.0, "areas": None, "lights": None}
+CACHE_TTL = 0.75  # coalesce poll + action bursts into one template render
+
+
+def _http() -> httpx.AsyncClient:
+    global _client
+    if _client is None or _client.is_closed:
+        _client = httpx.AsyncClient(
+            timeout=10, headers={"Authorization": f"Bearer {TOKEN}"},
+            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+        )
+    return _client
+
+
+def _invalidate() -> None:
+    _cache["at"] = 0.0
+
+
 async def ha_fetch() -> tuple[list[dict], list[dict]]:
     if MOCK:
         return copy.deepcopy(MOCK_AREAS), copy.deepcopy(mock_lights)
     if not TOKEN:
         raise HTTPException(503, "SUPERVISOR_TOKEN missing")
-    async with httpx.AsyncClient(timeout=10) as client:
-        response = await client.post(
-            f"{HA_API}/template",
-            json={"template": TEMPLATE},
-            headers={"Authorization": f"Bearer {TOKEN}"},
-        )
-        response.raise_for_status()
-        data = json.loads(response.text)
-    return data.get("areas", []), data.get("lights", [])
+    import time
+    now = time.monotonic()
+    if _cache["lights"] is not None and now - _cache["at"] < CACHE_TTL:
+        return copy.deepcopy(_cache["areas"]), copy.deepcopy(_cache["lights"])
+    response = await _http().post(f"{HA_API}/template", json={"template": TEMPLATE})
+    response.raise_for_status()
+    data = json.loads(response.text)
+    _cache.update(at=now, areas=data.get("areas", []), lights=data.get("lights", []))
+    return copy.deepcopy(_cache["areas"]), copy.deepcopy(_cache["lights"])
 
 
 async def ha_service(service: str, data: dict) -> None:
@@ -191,13 +210,9 @@ async def ha_service(service: str, data: dict) -> None:
         return
     if not TOKEN:
         raise HTTPException(503, "SUPERVISOR_TOKEN missing")
-    async with httpx.AsyncClient(timeout=10) as client:
-        response = await client.post(
-            f"{HA_API}/services/light/{service}",
-            json=data,
-            headers={"Authorization": f"Bearer {TOKEN}"},
-        )
-        response.raise_for_status()
+    response = await _http().post(f"{HA_API}/services/light/{service}", json=data)
+    response.raise_for_status()
+    _invalidate()
 
 
 def _mock_service(service: str, data: dict) -> None:
@@ -403,11 +418,29 @@ def preset_plan(leaves: list[dict], preset: dict) -> tuple[list[dict], list[str]
     return plan, skipped
 
 
-async def run_plan(plan: list[dict]) -> None:
+def batch_plan(plan: list[dict]) -> list[dict]:
+    """Group steps with identical service+data into one call with an
+    entity_id list. A preset for 8 lamps becomes 1-2 HA calls instead
+    of 8 sequential ones."""
+    groups: dict[tuple, dict] = {}
     for step in plan:
-        await ha_service(step["service"], {
-            "entity_id": step["entity_id"], "transition": TRANSITION, **step["data"],
-        })
+        key = (step["service"], tuple(sorted(
+            (k, tuple(v) if isinstance(v, list) else v) for k, v in step["data"].items())))
+        group = groups.setdefault(key, {"service": step["service"],
+                                        "data": dict(step["data"]), "entity_id": []})
+        if step["entity_id"] not in group["entity_id"]:
+            group["entity_id"].append(step["entity_id"])
+    return list(groups.values())
+
+
+async def run_plan(plan: list[dict]) -> None:
+    """Dispatch batched groups concurrently: distinct brightness
+    values still fan out, but never sequentially."""
+    calls = [ha_service(g["service"], {
+        "entity_id": g["entity_id"], "transition": TRANSITION, **g["data"],
+    }) for g in batch_plan(plan)]
+    if calls:
+        await asyncio.gather(*calls)
 
 
 # ---------------------------------------------------------------- API
@@ -605,8 +638,16 @@ async def put_presets(body: PresetsIn):
 
 # ---------------------------------------------------------------- static
 STATIC = BASE / "static"
+class CachedStatic(StaticFiles):
+    def file_response(self, *args, **kwargs):
+        response = super().file_response(*args, **kwargs)
+        # Vite asset filenames are content-hashed: cache forever.
+        response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        return response
+
+
 if (STATIC / "assets").exists():
-    app.mount("/assets", StaticFiles(directory=STATIC / "assets"), name="assets")
+    app.mount("/assets", CachedStatic(directory=STATIC / "assets"), name="assets")
 
 
 @app.get("/{path:path}")
