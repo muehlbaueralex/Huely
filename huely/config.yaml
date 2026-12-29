@@ -1,0 +1,21 @@
+name: Huely
+version: "0.1.0"
+slug: huely
+image: ghcr.io/muehlbaueralex/huely
+description: Elegant light control for Home Assistant
+url: https://github.com/muehlbaueralex/Huely
+arch:
+  - aarch64
+  - amd64
+startup: application
+boot: auto
+init: false
+ingress: true
+ingress_port: 8099
+ingress_stream: true
+panel_icon: mdi:lightbulb-outline
+homeassistant_api: true
+options:
+  mock_mode: false
+schema:
+  mock_mode: bool
