@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.1
+
+- Tighter corner radius: cards and buttons now use 16 px instead
+  of Climara's 24 px, which looked too large on Huely's wide room
+  cards. Pills stay fully round, icon buttons stay circles.
+
 ## 0.1.0
 
 - First release. Rooms come from Home Assistant areas, lamps/groups

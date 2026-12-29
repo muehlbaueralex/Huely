@@ -4,7 +4,7 @@ import './styles.css';
 import {Theme,defineTheme} from '@astryxdesign/core/theme';
 import {Card} from '@astryxdesign/core/Card';
 import {clamp,kelvinCss,rgbCss,hsvToRgb,rgbToHsv,colorName,cardBackground,fmtKelvin} from './logic.js';
-const theme=defineTheme({name:'huely',tokens:{'--color-accent':['#c2410c','#fb923c'],'--radius-container':'24px'}});
+const theme=defineTheme({name:'huely',tokens:{'--color-accent':['#c2410c','#fb923c'],'--radius-container':'16px'}});
 const greeting=()=>{const h=new Date().getHours();return h<5?'Gute Nacht':h<11?'Guten Morgen':h<18?'Guten Tag':'Guten Abend'};
 async function api(path,opts){const r=await fetch(path,{headers:{'Content-Type':'application/json'},...opts});if(!r.ok)throw new Error(await r.text());return r.json()}
 const post=(path,body)=>api(path,{method:'POST',body:JSON.stringify(body||{})});

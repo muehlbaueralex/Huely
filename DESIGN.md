@@ -32,7 +32,10 @@ German UI for now.
 
 ## Corner radius: one radius everywhere
 
-- **All cards and buttons use the same corner radius: 24 px.**
+- **All cards and buttons use the same corner radius: 16 px.**
+  Deliberately tighter than Climara's 24 px: on Huely's wide room
+  cards 24 px looked too large (decided 2026-12-29 from 12/16/18/24
+  comparison screenshots). Do not "align" it back to Climara.
 - Exceptions are only fully round elements: pills, chips, badges,
   toggles, sliders and the toast are fully round (999 px), circular
   icon buttons and colour dots are circles (50 %).
@@ -108,7 +111,7 @@ German UI for now.
 
 - Position: below the greeting, above the actions. Smooth red
   gradient like the room cards
-  (`linear-gradient(145deg,#5c0b0b,#3d0707 60%,#2a0505)`), 24 px
+  (`linear-gradient(145deg,#5c0b0b,#3d0707 60%,#2a0505)`), 16 px
   radius, retry as circular glass icon button only
   (`aria-label="Erneut versuchen"`).
 - Polling resilience like Climara: silent retries with backoff,
