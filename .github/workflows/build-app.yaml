@@ -1,0 +1,55 @@
+name: Build app image
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "huely/**"
+      - ".github/workflows/build-app.yaml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Read version from config.yaml
+        id: version
+        run: |
+          version="$(grep -E '^version:' huely/config.yaml | head -1 | sed -E 's/version:[[:space:]]*"?([^"]+)"?/\1/')"
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Building Huely $version"
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: huely
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/muehlbaueralex/huely:${{ steps.version.outputs.version }}
+            ghcr.io/muehlbaueralex/huely:latest
+          labels: |
+            io.hass.name=Huely
+            io.hass.description=Elegant light control for Home Assistant
+            io.hass.type=app
+            io.hass.version=${{ steps.version.outputs.version }}
+            io.hass.arch=aarch64|amd64
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
