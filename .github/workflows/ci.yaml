@@ -13,6 +13,6 @@ jobs:
         with: {python-version: '3.14'}
       - uses: astral-sh/setup-uv@v6
       - run: uv sync --frozen --project huely
-      - run: uv run --project huely python -m unittest discover -s huely/test -v
+      - run: uv run --project huely pytest huely/test -v
       - run: uv run --project huely ruff check huely/app huely/test scripts
       - run: python3 scripts/check_version.py
