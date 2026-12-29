@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Version must agree everywhere, changelogs must be identical."""
 import pathlib
 import re

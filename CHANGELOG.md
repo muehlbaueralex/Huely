@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.1
+
+- Test infrastructure only, no UI or behaviour change: backend tests
+  migrated from unittest to pytest (fixtures, parametrize,
+  pytest-asyncio for the async tests; ruff now also checks the PT
+  pytest rules). pytest is a dev dependency only -- the runtime image
+  still installs with `uv sync --no-dev`, so nothing extra ships.
+
 ## 0.2.0
 
 - Live instead of polling: one backend websocket to Home Assistant
