@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.4
+
+- Performance learnings codified, no UI or behaviour change: new
+  root `AGENTS.md` binds every agent to the process and performance
+  rules (DESIGN.md first, mock screenshot before push, optimistic
+  UI, batching, pooled HTTP client, SSE push with polling fallback
+  only, < 100 kB gzip bundle budget, privacy and push limits).
+  New `scripts/perf_check.py` enforces the budgets deterministically
+  in ~1 s (bundle gzip, mock-state payload/latency, batching and
+  static invariants, non-zero exit on breach); it runs before
+  every UI/API push and as a CI step.
+  Measured at codification: bundle 77,889 B gzip, mock state
+  5,531 B raw / 736 B gzip, state render median 0.21 ms,
+  8 identical lamps batched into 1 service call.
+
 ## 0.2.3
 
 - Hidden entities stay hidden: a light hidden in Home Assistant
