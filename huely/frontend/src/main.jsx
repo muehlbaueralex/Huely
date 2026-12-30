@@ -1,7 +1,7 @@
 import React,{useEffect,useMemo,useRef,useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import './styles.css';
-import {clamp,kelvinCss,rgbCss,hsvToRgb,rgbToHsv,colorName,cardBackground,fmtKelvin,parseCachedState,pollDue,haptic} from './logic.js';
+import {clamp,kelvinCss,rgbCss,hsvToRgb,rgbToHsv,colorName,cardBackground,fmtKelvin,parseCachedState,pollDue,haptic,sliderValueFromPointer} from './logic.js';
 const greeting=()=>{const h=new Date().getHours();return h<5?'Gute Nacht':h<11?'Guten Morgen':h<18?'Guten Tag':'Guten Abend'};
 async function api(path,opts){const r=await fetch(path,{headers:{'Content-Type':'application/json'},...opts});if(!r.ok)throw new Error(await r.text());return r.json()}
 const post=(path,body)=>api(path,{method:'POST',body:JSON.stringify(body||{})});
@@ -25,21 +25,34 @@ function Toggle({on,disabled,small,label,onChange}){
 }
 function Slider({value,disabled,label,onCommit,temp}){
  const [local,setLocal]=useState(null);
- const lastSent=useRef(0),lastValue=useRef(null);
+ const lastSent=useRef(0),lastValue=useRef(null),dragging=useRef(false);
  const shown=local??value??0;
  // Live feedback while dragging: commit throttled to ~5/s, trailing
  // value always sent on release. Local thumb never waits for network.
+ // Pointer position is computed here, not by the native range input:
+ // WKWebView animates a track tap stepwise through intermediate
+ // values, so label, thumb and lamp diverged. A tap now sets the
+ // exact tapped value in one commit; drag uses pointer capture.
  const commit=(v,force)=>{
   const now=Date.now();
   if(!force&&(now-lastSent.current<200||v===lastValue.current))return;
   lastSent.current=now;lastValue.current=v;onCommit(v)};
+ const fromEvent=e=>{const r=e.currentTarget.getBoundingClientRect();
+  return sliderValueFromPointer(e.clientX,r.left,r.width,temp?22:20)};
  return <input type="range" min="0" max="100" step="1" value={shown} disabled={disabled}
   aria-label={label} className={`${temp?'range tempRange':'range'}${shown<=0?' zero':''}`}
   style={{'--fill':`${shown}%`}}
   onClick={e=>e.stopPropagation()}
-  onChange={e=>{const v=Number(e.target.value);setLocal(v);commit(v)}}
-  onPointerUp={e=>{const v=Number(e.target.value);setLocal(null);commit(v,true)}}
-  onKeyUp={e=>{if(e.key.startsWith('Arrow')){const v=Number(e.target.value);setLocal(null);commit(v,true)}}}/>;
+  onPointerDown={e=>{if(disabled)return;e.preventDefault();e.stopPropagation();
+   dragging.current=true;e.currentTarget.setPointerCapture(e.pointerId);
+   const v=fromEvent(e);setLocal(v);commit(v,true)}}
+  onPointerMove={e=>{if(!dragging.current)return;const v=fromEvent(e);
+   setLocal(v);commit(v)}}
+  onPointerUp={e=>{if(!dragging.current)return;dragging.current=false;
+   const v=fromEvent(e);setLocal(null);commit(v,true)}}
+  onPointerCancel={()=>{dragging.current=false;setLocal(null)}}
+  onChange={e=>{if(dragging.current)return; // keyboard only
+   setLocal(null);commit(Number(e.target.value),true)}}/>;
 }
 const unavailable=light=>light.state==='unavailable'||light.state==='unknown';
 const unavailLabel=light=>light.state==='unknown'?'Status unbekannt':'Nicht verfügbar';
@@ -168,18 +181,33 @@ function ColorScreen({light,parentName,onBack,act,toastHint}){
  const initial=light.rgb?rgbToHsv(light.rgb):{h:30,s:1,v:1};
  const [hsv,setHsv]=useState(initial);
  const [kelvin,setKelvin]=useState(light.kelvin||2700);
- const wheelRef=useRef(null);
+ // White is a mode, not a colour on the wheel: without it the screen
+ // kept showing the last colour after "Auf Weiß stellen" even though
+ // the lamp had switched, so the button looked broken.
+ const [white,setWhite]=useState(!light.rgb&&!!light.kelvin);
+ const wheelRef=useRef(null),localActionRef=useRef(0);
+ const markLocal=()=>{localActionRef.current=Date.now()};
+ // External changes (Hue app, wall switch, reconcile) sync the
+ // screen; our own optimistic patch within 1.5 s must not fight the
+ // wheel handle or flip the mode back.
+ const rgbKey=light.rgb?light.rgb.join():'';
+ useEffect(()=>{
+  if(Date.now()-localActionRef.current<1500)return;
+  if(light.rgb){setHsv(rgbToHsv(light.rgb));setWhite(false)}
+  else if(light.kelvin){setKelvin(light.kelvin);setWhite(true)}
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+ },[light.entity_id,rgbKey,light.kelvin]);
  const rgb=hsvToRgb(hsv.h,hsv.s,1);
  const pick=e=>{
   const r=wheelRef.current.getBoundingClientRect();
   const x=(e.clientX-r.left)/r.width*2-1,y=(e.clientY-r.top)/r.height*2-1;
   const dist=Math.min(1,Math.hypot(x,y));
   let h=Math.atan2(y,x)*180/Math.PI+90;if(h<0)h+=360;
-  const next={h,s:dist,v:1};setHsv(next);
+  const next={h,s:dist,v:1};setHsv(next);setWhite(false);markLocal();
   return hsvToRgb(next.h,next.s,1);
  };
  const handleAngle=(hsv.h-90)*Math.PI/180;
- const hx=Math.cos(handleAngle)*hsv.s*46,hy=Math.sin(handleAngle)*hsv.s*46;
+ const hx=white?0:Math.cos(handleAngle)*hsv.s*46,hy=white?0:Math.sin(handleAngle)*hsv.s*46;
  return <main className="app">
   <header className="head">
    <button type="button" className="glass" aria-label="Zurück zum Raum" onClick={onBack}><Icon name="back" size={18}/></button>
@@ -188,17 +216,17 @@ function ColorScreen({light,parentName,onBack,act,toastHint}){
    <Toggle on={light.state==='on'} disabled={unavailable(light)} label={`${light.name} schalten`}
     onChange={on=>act('light-toggle',light,on)}/></header>
   <div className="wheel-wrap"><div ref={wheelRef} className="wheel" role="slider"
-    aria-label={`Farbe für ${light.name}`} aria-valuetext={colorName(rgb)} tabIndex={0}
+    aria-label={`Farbe für ${light.name}`} aria-valuetext={white?'Weiß':colorName(rgb)} tabIndex={0}
     onPointerDown={e=>{e.currentTarget.setPointerCapture(e.pointerId);pick(e)}}
     onPointerMove={e=>{if(e.buttons){const rgbNow=pick(e);const now=Date.now();if(now-(wheelRef.current._sent||0)>250){wheelRef.current._sent=now;act('light-color',light,rgbNow)}}}}
     onPointerUp={e=>act('light-color',light,pick(e))}>
-   <span className="handle" style={{transform:`translate(-50%,-50%) translate(${hx}cqw,${hy}cqw)`,background:rgbCss(rgb)}}/>
+   <span className="handle" style={{transform:`translate(-50%,-50%) translate(${hx}cqw,${hy}cqw)`,background:white?kelvinCss(kelvin):rgbCss(rgb)}}/>
   </div></div>
-  <p className="color-name">{colorName(rgb)}</p>
+  <p className="color-name">{white?'Weiß':colorName(rgb)}</p>
   <p className="color-sub">{light.members?.length>1?'Gilt für die ganze Gruppe':'Nur diese Birne'}</p>
   <div className="swatches">{SWATCHES.map(swatch=><button key={swatch.join()} type="button"
-    className={`swatch${rgb.join()===swatch.join()?' act':''}`} style={{background:rgbCss(swatch)}}
-    aria-label={`Farbe ${colorName(swatch)}`} onClick={()=>{setHsv(rgbToHsv(swatch));act('light-color',light,swatch)}}/>)}</div>
+    className={`swatch${!white&&rgb.join()===swatch.join()?' act':''}`} style={{background:rgbCss(swatch)}}
+    aria-label={`Farbe ${colorName(swatch)}`} onClick={()=>{setHsv(rgbToHsv(swatch));setWhite(false);markLocal();act('light-color',light,swatch)}}/>)}</div>
   <section className="bright-card">
    <div className="set-row"><span className="lbl">Helligkeit</span><span className="val">{light.brightness_pct??0} %</span></div>
    <Slider value={light.brightness_pct??0} disabled={unavailable(light)} label={`Helligkeit ${light.name}`}
@@ -207,10 +235,11 @@ function ColorScreen({light,parentName,onBack,act,toastHint}){
     <span className="val">{fmtKelvin(kelvin)}</span></div>
    <Slider temp value={clamp((kelvin-2000)/4500*100,0,100)} disabled={unavailable(light)}
     label={`Farbtemperatur ${light.name}`}
-    onCommit={v=>{const k=Math.round((2000+v/100*4500)/50)*50;setKelvin(k);act('light-white',light,k)}}/>
+    onCommit={v=>{const k=Math.round((2000+v/100*4500)/50)*50;setKelvin(k);setWhite(true);markLocal();act('light-white',light,k)}}/>
    <div className="temp-ends"><span>Warm</span><span>Kalt</span></div></>}
   </section>
-  <button type="button" className="white-btn" onClick={()=>act('light-white',light,kelvin)}>Auf Weiß stellen</button>
+  <button type="button" className="white-btn" disabled={unavailable(light)}
+   onClick={()=>{setWhite(true);markLocal();act('light-white',light,kelvin)}}>Auf Weiß stellen</button>
   {toastHint}
  </main>;
 }
@@ -264,6 +293,7 @@ function App(){
  const [colorTarget,setColorTarget]=useState(null);
  const [error,setError]=useState(''),[loaded,setLoaded]=useState(!!cached),[toast,setToast]=useState('');
  const toastTimer=useRef(null),failCount=useRef(0),lastActionRef=useRef(0),scheduleRefreshRef=useRef(null);
+ const lastBrightnessRef=useRef({}); // restore level across off/on, like the backend snapshot
  const sseHealthyRef=useRef(false),liveRef=useRef(true),lastPollRef=useRef(0);
  const showToast=msg=>{setToast(msg);clearTimeout(toastTimer.current);
   toastTimer.current=setTimeout(()=>setToast(''),3200)};
@@ -347,9 +377,11 @@ function App(){
    if(kind.startsWith('room-')||kind==='preset'){
      if(room.id!==target.id)return room;
      if(kind==='room-toggle')return recompute({...room,active_preset:null,
-       fixtures:room.fixtures.map(f=>patchLight(f,value
-         ?{state:'on',brightness_pct:f.brightness_pct??70}
-         :{state:'off',brightness_pct:null}))});
+       fixtures:room.fixtures.map(f=>{
+         if(!value&&f.brightness_pct)lastBrightnessRef.current[f.entity_id]=f.brightness_pct;
+         return patchLight(f,value
+          ?{state:'on',brightness_pct:f.brightness_pct??lastBrightnessRef.current[f.entity_id]??70}
+          :{state:'off',brightness_pct:null})})});
      if(kind==='preset')return recompute({...room,active_preset:value.id,
        fixtures:room.fixtures.map(f=>patchLight(f,{state:'on',
          brightness_pct:value.brightness_pct,kelvin:value.kelvin,rgb:null}))});
@@ -370,8 +402,12 @@ function App(){
      const apply=light=>{
        if(light.entity_id!==target.entity_id)return light;
        touched=true;
-       if(kind==='light-toggle')return patchLight(light,value
-         ?{state:'on',brightness_pct:light.brightness_pct??70}:{state:'off',brightness_pct:null});
+       if(kind==='light-toggle'){
+         if(!value&&light.brightness_pct)lastBrightnessRef.current[light.entity_id]=light.brightness_pct;
+         // Colour/Kelvin stay in the patch: off/on restores them.
+         return patchLight(light,value
+          ?{state:'on',brightness_pct:light.brightness_pct??lastBrightnessRef.current[light.entity_id]??70}
+          :{state:'off',brightness_pct:null})}
        if(kind==='light-brightness')return patchLight(light,value<=0
          ?{state:'off',brightness_pct:null}:{state:'on',brightness_pct:value});
        if(kind==='light-color')return patchLight(light,{state:'on',rgb:value,kelvin:null});

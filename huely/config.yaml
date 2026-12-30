@@ -1,5 +1,5 @@
 name: Huely
-version: "0.2.5"
+version: "0.2.6"
 slug: huely
 image: ghcr.io/muehlbaueralex/huely
 description: Elegant light control for Home Assistant

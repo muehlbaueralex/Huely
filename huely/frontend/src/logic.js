@@ -60,3 +60,12 @@ export function pollDue({hidden,sseHealthy,live,now,lastPollAt}){
 export function haptic(){
  try{if(typeof navigator!=='undefined')navigator.vibrate?.(8)}catch{}
 }
+
+// Exact slider value for a pointer position. Native range inputs in
+// WKWebView animate a track tap stepwise through intermediate values
+// (and fire change for each), which fed wrong targets into the
+// proportional room scaling; Huely computes the tapped value itself.
+export function sliderValueFromPointer(clientX,left,width,thumb=20){
+ const usable=Math.max(1,width-thumb);
+ return Math.round(clamp((clientX-left-thumb/2)/usable,0,1)*100);
+}

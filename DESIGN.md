@@ -88,7 +88,14 @@ German UI for now.
   everything off → restore the last state per lamp.
 - Room brightness scales the on-lamps **proportionally**, preserving
   differences; off lamps stay off. From all-off the slider turns
-  every reachable lamp on at that value.
+  every reachable lamp on at that value. Scaling uses a baseline
+  snapshot from the start of the gesture (0.2.6), so revised
+  intermediate targets never compound against the still
+  transitioning brightness.
+- Sliders compute the pointer value themselves (0.2.6): a tap sets
+  the exact tapped value in one commit, drag uses pointer capture.
+  The native range tap animation in WKWebView (stepwise intermediate
+  values) must never feed targets -- label, thumb and lamp converge.
 - Three scene presets per room, one tap: Entspannen / Normal / Hell
   by default. Applying a preset is absolute (brightness for all,
   Kelvin clamped per lamp) and **pulls colour lamps to white**.
@@ -107,6 +114,16 @@ German UI for now.
   temperature slider and "Auf Weiß stellen" as the way back from
   colour. Subtitle says whether it applies to the group or only
   this bulb.
+- White is a mode on the colour screen (0.2.6): after "Auf Weiß
+  stellen" or moving the Kelvin slider the label reads "Weiß", the
+  handle sits in the wheel centre in the Kelvin colour, and no
+  swatch is active. The screen syncs with external changes; it
+  never keeps showing a colour the lamp no longer has.
+- Light actions act on the fixture's leaf bulbs, never on a Hue
+  group entity (grouped_light does not reliably apply Kelvin or
+  restore colour). Toggling a lamp off snapshots brightness plus
+  colour/Kelvin per leaf; toggling back on restores that snapshot
+  explicitly -- off/on never resets a chosen colour to white.
 
 ## Unavailable lamps (HA standard)
 

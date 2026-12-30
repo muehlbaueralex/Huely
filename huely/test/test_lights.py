@@ -225,3 +225,98 @@ def test_distinct_brightness_stays_separate(main):
              "data": {"brightness_pct": 80}},
             {"entity_id": "light.c", "service": "turn_off", "data": {}}]
     assert len(main.batch_plan(plan)) == 3
+
+
+def test_light_action_targets_leaves_not_group_entity(main, areas, light):
+    # Küche shape: visible group, only member hidden. Colour/white/
+    # toggle must reach the bulb, not the Hue grouped_light entity,
+    # which does not reliably apply Kelvin or restore colour.
+    lights = [
+        light("light.kuche", "Küche", "living", "on", 59,
+              ["light.kuche_1"], ("color_temp", "hs"), None, [255, 128, 0]),
+        light("light.kuche_1", "Küche 1", "living", "on", 59, [],
+              ("color_temp", "hs"), None, [255, 128, 0], hidden=True),
+        light("light.desk", "Desk", "living", "on", 102),
+    ]
+    rooms = main.derive_rooms(areas, lights)
+    assert main.resolve_targets("light.kuche", rooms) == ["light.kuche_1"]
+    assert main.resolve_targets("light.kuche_1", rooms) == ["light.kuche_1"]
+    assert main.resolve_targets("light.desk", rooms) == ["light.desk"]
+
+
+def test_restore_data_carries_colour_or_kelvin(main, light):
+    orange = light("light.a", "A", "living", "on", 59, [],
+                   ("color_temp", "hs"), None, [255, 128, 0])
+    assert main.restore_data(main.snapshot_light(orange)) == {
+        "brightness_pct": 23, "rgb_color": [255, 128, 0]}
+    white = light("light.b", "B", "living", "on", 128, [],
+                  ("color_temp", "hs"), 4950, None)
+    assert main.restore_data(main.snapshot_light(white)) == {
+        "brightness_pct": 50, "color_temp_kelvin": 4950}
+    assert main.restore_data({}) == {}
+
+
+def test_white_then_toggle_cycle_restores_white(main):
+    # End to end in mock mode: orange -> white -> off -> on stays
+    # white at the same brightness, on the leaf bulb.
+    import asyncio
+    import copy
+
+    main.mock_lights = copy.deepcopy(main.MOCK_LIGHTS)
+    main.app_state["last_light"] = {}
+    asyncio.run(main.store.refresh(force=True))
+    asyncio.run(main.light_white("light.unterschranklicht",
+                                 main.KelvinIn(kelvin=4950)))
+    bulb = next(l for l in main.mock_lights
+                if l["entity_id"] == "light.unterschranklicht_1")
+    assert bulb["color_temp_kelvin"] == 4950
+    assert bulb["rgb_color"] is None
+    asyncio.run(main.light_toggle("light.unterschranklicht",
+                                  main.ToggleIn(on=False)))
+    assert bulb["state"] == "off"
+    asyncio.run(main.light_toggle("light.unterschranklicht",
+                                  main.ToggleIn(on=True)))
+    assert bulb["state"] == "on"
+    assert bulb["color_temp_kelvin"] == 4950
+    assert bulb["rgb_color"] is None
+    assert bulb["brightness"] == 59  # 23 % restored, not a default
+
+
+def test_colour_survives_toggle_cycle(main):
+    import asyncio
+    import copy
+
+    main.mock_lights = copy.deepcopy(main.MOCK_LIGHTS)
+    main.app_state["last_light"] = {}
+    asyncio.run(main.store.refresh(force=True))
+    asyncio.run(main.light_toggle("light.unterschranklicht",
+                                  main.ToggleIn(on=False)))
+    asyncio.run(main.light_toggle("light.unterschranklicht",
+                                  main.ToggleIn(on=True)))
+    bulb = next(l for l in main.mock_lights
+                if l["entity_id"] == "light.unterschranklicht_1")
+    assert bulb["state"] == "on"
+    assert bulb["rgb_color"] == [255, 128, 0]  # orange restored
+    assert bulb["brightness"] == 59
+
+
+def test_room_brightness_baseline_is_idempotent(main, light):
+    # Tap/drag sends intermediate targets; each must scale from the
+    # gesture baseline, not from the still-transitioning brightness,
+    # or the final value compounds away from the tapped value.
+    leaves = [light("light.a", "A", "living", "on", 59)]  # 23 %
+    baseline = {"light.a": 23}
+    for target in (30, 45, 60, 76):
+        plan = main.room_brightness_plan(leaves, target, baseline)
+        assert plan[0]["data"]["brightness_pct"] == target
+    # Proportional differences preserved from baseline.
+    leaves = [light("light.a", "A", "living", "on", 51),
+              light("light.b", "B", "living", "on", 153)]
+    plan = main.room_brightness_plan(leaves, 80, {"light.a": 20, "light.b": 60})
+    by_id = {s["entity_id"]: s["data"]["brightness_pct"] for s in plan}
+    assert by_id == {"light.a": 40, "light.b": 100}
+    # No baseline (all off): absolute target; zero turns off.
+    off = [light("light.a", "A", "living")]
+    assert main.room_brightness_plan(off, 50, {})[0]["data"] == {"brightness_pct": 50}
+    on = [light("light.a", "A", "living", "on", 128)]
+    assert main.room_brightness_plan(on, 0, {"light.a": 50})[0]["service"] == "turn_off"

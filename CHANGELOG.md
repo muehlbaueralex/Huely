@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.2.6
+
+- Fix "Auf Weiß stellen" looking broken and colour not surviving
+  off/on. The colour screen kept its colour/Kelvin in local state
+  only, so after switching to white it still showed the old colour
+  (handle, label, swatch) even though the lamp had switched; white
+  is now a mode on the screen ("Weiß" label, handle centred in the
+  Kelvin colour) and the screen syncs with external changes.
+- Light actions (toggle, brightness, colour, white) now act on a
+  fixture's leaf bulbs instead of the group entity: Hue
+  grouped_light entities do not reliably apply colour temperature
+  or restore colour after off/on, the bulbs do. Toggling off
+  snapshots brightness plus colour/Kelvin per leaf (persisted in
+  the app state); toggling back on restores that snapshot
+  explicitly instead of a bare turn_on, so a chosen colour
+  survives off/on for groups and single bulbs alike.
+- Fix slider taps landing on wrong values: WKWebView animates a
+  track tap stepwise through intermediate values, and each
+  intermediate room-brightness target scaled proportionally from
+  the still-transitioning brightness, compounding away from the
+  tapped value (label, thumb and lamp all disagreed). Sliders now
+  compute the pointer value themselves -- tap sets the exact value
+  in one commit, drag uses pointer capture -- and room scaling
+  uses a baseline snapshot from the start of the gesture, so
+  revised targets are idempotent. Applies to room, lamp, colour
+  brightness and Kelvin sliders alike.
+
 ## 0.2.5
 
 - CI fix, no UI or behaviour change: snapshot pushes cannot delete

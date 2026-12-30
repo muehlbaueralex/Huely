@@ -38,3 +38,14 @@ test('polling is fallback only: 60s safety when SSE healthy, else 5s',()=>{
  assert.equal(pollDue({...base,live:false,lastPollAt:96000}),false); // 4s < 5s
  assert.equal(pollDue({...base,hidden:true,lastPollAt:0}),false);
 });
+import {sliderValueFromPointer} from '../src/logic.js';
+test('slider tap sets exact tapped value',()=>{
+ // 390px card slider: left 24, width 342, thumb 20
+ const at=pct=>24+10+(342-20)*pct/100;
+ assert.equal(sliderValueFromPointer(at(76),24,342),76);
+ assert.equal(sliderValueFromPointer(at(23),24,342),23);
+ assert.equal(sliderValueFromPointer(at(0),24,342),0);
+ assert.equal(sliderValueFromPointer(at(100),24,342),100);
+ assert.equal(sliderValueFromPointer(-50,24,342),0);   // clamped
+ assert.equal(sliderValueFromPointer(9999,24,342),100); // clamped
+});

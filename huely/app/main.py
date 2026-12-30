@@ -50,7 +50,8 @@ OPTS = load_options()
 MOCK = bool(OPTS.get("mock_mode", os.getenv("MOCK_MODE") == "1"))
 
 # ---------------------------------------------------------------- state
-app_state: dict[str, Any] = {"presets": copy.deepcopy(DEFAULT_PRESETS), "last_room": {}}
+app_state: dict[str, Any] = {"presets": copy.deepcopy(DEFAULT_PRESETS), "last_room": {},
+                             "last_light": {}}
 _lock = asyncio.Lock()
 
 
@@ -81,6 +82,8 @@ def load_state() -> None:
         ]
     if isinstance(data.get("last_room"), dict):
         app_state["last_room"] = data["last_room"]
+    if isinstance(data.get("last_light"), dict):
+        app_state["last_light"] = data["last_light"]
 
 
 def save_state() -> None:
@@ -144,10 +147,10 @@ MOCK_LIGHTS = [
            "on", 200, hidden=True),
     # Visible Hue group whose only member is hidden: the fixture shows,
     # the hidden bulb does not (level 3 only), room actions still reach it.
-    _light("light.unterschranklicht", "Unterschranklicht", "kuche", "on", 102,
-           ["light.unterschranklicht_1"], ("color_temp",), 2700),
+    _light("light.unterschranklicht", "Unterschranklicht", "kuche", "on", 59,
+           ["light.unterschranklicht_1"], ("color_temp", "hs"), None, [255, 128, 0]),
     _light("light.unterschranklicht_1", "Unterschranklicht 1", "kuche",
-           "on", 102, [], ("color_temp",), 2700, hidden=True),
+           "on", 59, [], ("color_temp", "hs"), None, [255, 128, 0], hidden=True),
     _light("light.ankleide_decke", "Deckenlampe", "ankleide", "on", 255, [], ("color_temp",), 3000),
     _light("light.buro_decke", "Deckenlicht", "buro"),
     _light("light.gast_decke", "Deckenlampe", "gast"),
@@ -781,6 +784,36 @@ def proportional_plan(leaves: list[dict], target_pct: int) -> list[dict]:
     ]
 
 
+# Proportional room scaling must be idempotent within one gesture:
+# intermediate targets (drag, tap animation) each scaled from the
+# still-transitioning HA brightness compound into a wrong final
+# value. The baseline is snapshotted at the first call of a burst
+# and reused until the gesture goes quiet.
+_room_baseline: dict[str, tuple[float, dict[str, int]]] = {}
+BASELINE_QUIET_S = 2.0
+
+
+def room_brightness_plan(leaves: list[dict], target_pct: int,
+                         baseline: dict[str, int]) -> list[dict]:
+    """Absolute per-leaf targets from the gesture baseline: each
+    on-lamp scales by target/baseline-average, however often the
+    target is revised mid-gesture. Off lamps stay off; with no
+    baseline (all off) every reachable lamp goes to the target."""
+    reachable = [l for l in leaves
+                 if l.get("state") not in ("unavailable", "unknown")]
+    if target_pct <= 0:
+        return [{"entity_id": l["entity_id"], "service": "turn_off", "data": {}}
+                for l in reachable if l.get("state") == "on"]
+    if not baseline:
+        return [{"entity_id": l["entity_id"], "service": "turn_on",
+                 "data": {"brightness_pct": target_pct}} for l in reachable]
+    avg = sum(baseline.values()) / len(baseline)
+    factor = target_pct / avg if avg else 1
+    return [{"entity_id": entity_id, "service": "turn_on",
+             "data": {"brightness_pct": max(1, min(100, round(pct * factor)))}}
+            for entity_id, pct in baseline.items()]
+
+
 def preset_plan(leaves: list[dict], preset: dict) -> tuple[list[dict], list[str]]:
     """Absolute preset for every reachable leaf: brightness for all,
     Kelvin (clamped per lamp) for lamps that support colour
@@ -825,6 +858,39 @@ async def run_plan(plan: list[dict]) -> None:
     if calls:
         await asyncio.gather(*calls)
 
+
+
+def resolve_targets(entity_id: str, rooms: list[dict]) -> list[str]:
+    """Leaf entities a light action acts on. A fixture (group, incl.
+    a visible group whose only member is hidden) acts on its leaves,
+    never on the group entity itself: Hue grouped_light entities do
+    not reliably apply colour temperature or restore colour after
+    off/on, the bulbs do. A bulb/standalone light is its own target."""
+    for room in rooms:
+        for fixture in room["fixtures"]:
+            if fixture["entity_id"] == entity_id:
+                return list(fixture.get("_leaf_ids") or [entity_id])
+    return [entity_id]
+
+
+def snapshot_light(light: dict) -> dict:
+    return {"brightness_pct": _pct(light),
+            "kelvin": light.get("color_temp_kelvin"),
+            "rgb": light.get("rgb_color")}
+
+
+def restore_data(saved: dict) -> dict:
+    """Explicit turn_on data restoring a snapshot: brightness plus
+    colour or Kelvin. A bare turn_on leaves the restored colour to
+    the integration/group, which resets Hue groups to white."""
+    data: dict[str, Any] = {}
+    if saved.get("brightness_pct"):
+        data["brightness_pct"] = saved["brightness_pct"]
+    if saved.get("rgb"):
+        data["rgb_color"] = saved["rgb"]
+    elif saved.get("kelvin"):
+        data["color_temp_kelvin"] = saved["kelvin"]
+    return data
 
 
 # ---------------------------------------------------------------- API
@@ -981,11 +1047,9 @@ async def room_toggle(room_id: str, body: ToggleIn):
                 if leaf.get("state") in ("unavailable", "unknown"):
                     continue
                 saved = snapshot.get(leaf["entity_id"]) or {}
-                data: dict[str, Any] = {"brightness_pct": saved.get("brightness_pct") or 70}
-                if saved.get("rgb"):
-                    data["rgb_color"] = saved["rgb"]
-                elif saved.get("kelvin"):
-                    data["color_temp_kelvin"] = saved["kelvin"]
+                data = {"brightness_pct": saved.get("brightness_pct") or 70,
+                        **{k: v for k, v in restore_data(saved).items()
+                           if k != "brightness_pct"}}
                 plan.append({"entity_id": leaf["entity_id"], "service": "turn_on",
                              "data": data})
             await run_plan(plan)
@@ -999,7 +1063,16 @@ async def room_brightness(room_id: str, body: BrightnessIn):
             rooms, by_id = await current_rooms()
             room = find_room(rooms, room_id)
             leaves = [by_id[leaf] for leaf in room["leaves"] if leaf in by_id]
-            await run_plan(proportional_plan(leaves, body.brightness_pct))
+            now = time.monotonic()
+            cached = _room_baseline.get(room_id)
+            if cached and now - cached[0] < BASELINE_QUIET_S:
+                baseline = cached[1]
+            else:
+                baseline = {l["entity_id"]: _pct(l) for l in leaves
+                            if l.get("state") == "on" and _pct(l)}
+            _room_baseline[room_id] = (now, baseline)
+            await run_plan(room_brightness_plan(leaves, body.brightness_pct,
+                                                baseline))
 
     await coalescer.run(f"room-brightness:{room_id}", apply)
     return {"ok": True}
@@ -1025,23 +1098,64 @@ async def room_preset(room_id: str, body: PresetApplyIn):
 @app.post("/api/lights/{entity_id}/toggle")
 async def light_toggle(entity_id: str, body: ToggleIn):
     async with _lock:
-        await ha_service("turn_on" if body.on else "turn_off",
-                         {"entity_id": entity_id, "transition": TRANSITION})
+        rooms, by_id = await current_rooms()
+        targets = resolve_targets(entity_id, rooms)
+        if not body.on:
+            # Snapshot before switching off, so turning back on in
+            # Huely restores exactly this colour/Kelvin/brightness
+            # instead of whatever the group/integration defaults to.
+            snapshot = {t: snapshot_light(by_id[t]) for t in targets
+                        if by_id.get(t, {}).get("state") == "on"}
+            if snapshot:
+                app_state["last_light"][entity_id] = snapshot
+                save_state()
+            await run_plan([{"entity_id": t, "service": "turn_off", "data": {}}
+                            for t in targets])
+        else:
+            snapshot = app_state["last_light"].get(entity_id) or {}
+            plan = []
+            for target in targets:
+                saved = snapshot.get(target) or {}
+                plan.append({"entity_id": target, "service": "turn_on",
+                             "data": restore_data(saved)})
+            await run_plan(plan)
     return {"ok": True}
+
+
+async def _light_action(entity_id: str, data: dict) -> None:
+    """One setting for a fixture/bulb, batched onto its leaves, and
+    remembered as the state a later off/on cycle restores."""
+    async with _lock:
+        rooms, by_id = await current_rooms()
+        targets = resolve_targets(entity_id, rooms)
+        snapshot = app_state["last_light"].setdefault(entity_id, {})
+        for target in targets:
+            saved = snapshot.get(target) or (
+                snapshot_light(by_id[target]) if target in by_id else {})
+            if "brightness_pct" in data:
+                saved["brightness_pct"] = data["brightness_pct"]
+            if "rgb_color" in data:
+                saved["rgb"], saved["kelvin"] = data["rgb_color"], None
+            if "color_temp_kelvin" in data:
+                saved["kelvin"], saved["rgb"] = data["color_temp_kelvin"], None
+            snapshot[target] = saved
+        save_state()
+        await run_plan([{"entity_id": t, "service": "turn_on", "data": data}
+                        for t in targets])
 
 
 @app.post("/api/lights/{entity_id}/brightness")
 async def light_brightness(entity_id: str, body: BrightnessIn):
     async def apply():
-        async with _lock:
-            if body.brightness_pct <= 0:
-                await ha_service("turn_off",
-                                 {"entity_id": entity_id, "transition": TRANSITION})
-            else:
-                await ha_service("turn_on", {
-                    "entity_id": entity_id, "transition": TRANSITION,
-                    "brightness_pct": body.brightness_pct,
-                })
+        if body.brightness_pct <= 0:
+            async with _lock:
+                rooms, _ = await current_rooms()
+                await run_plan([{"entity_id": t, "service": "turn_off",
+                                 "data": {}}
+                                for t in resolve_targets(entity_id, rooms)])
+        else:
+            await _light_action(entity_id,
+                                {"brightness_pct": body.brightness_pct})
 
     await coalescer.run(f"light-brightness:{entity_id}", apply)
     return {"ok": True}
@@ -1052,10 +1166,7 @@ async def light_color(entity_id: str, body: ColorIn):
     rgb = [max(0, min(255, int(v))) for v in body.rgb]
 
     async def apply():
-        async with _lock:
-            await ha_service("turn_on", {
-                "entity_id": entity_id, "transition": TRANSITION, "rgb_color": rgb,
-            })
+        await _light_action(entity_id, {"rgb_color": rgb})
 
     await coalescer.run(f"light-color:{entity_id}", apply)
     return {"ok": True}
@@ -1070,11 +1181,7 @@ async def light_white(entity_id: str, body: KelvinIn):
     kelvin = int(min(caps[1], max(caps[0], body.kelvin)))
 
     async def apply():
-        async with _lock:
-            await ha_service("turn_on", {
-                "entity_id": entity_id, "transition": TRANSITION,
-                "color_temp_kelvin": kelvin,
-            })
+        await _light_action(entity_id, {"color_temp_kelvin": kelvin})
 
     await coalescer.run(f"light-white:{entity_id}", apply)
     return {"ok": True, "kelvin": kelvin}
