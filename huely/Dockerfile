@@ -20,12 +20,37 @@ WORKDIR /app
 COPY pyproject.toml uv.lock /app/
 RUN uv sync --frozen --no-dev --no-install-project
 COPY app /app/app
+# Snapshot pushes cannot delete files, so superseded hashed bundles
+# accumulate unreferenced under app/static/assets in the repo.
+# Prune everything index.html (and JS chunks it references) does
+# not name, so the shipped image stays clean despite repo bloat.
+RUN python3 -c 'exec(chr(10).join([ \
+"import os, pathlib", \
+"root = pathlib.Path(os.environ.get(\"HUELY_STATIC_DIR\", \"/app/app/static\"))", \
+"assets = root / \"assets\"", \
+"files = [p for p in sorted(assets.rglob(\"*\")) if p.is_file()] if assets.is_dir() else []", \
+"texts = [(root / \"index.html\").read_text(errors=\"ignore\")]", \
+"kept = set()", \
+"changed = True", \
+"while changed:", \
+"    changed = False", \
+"    for p in files:", \
+"        if p not in kept and any(p.name in t for t in texts):", \
+"            kept.add(p)", \
+"            changed = True", \
+"            if p.suffix == \".js\":", \
+"                texts.append(p.read_text(errors=\"ignore\"))", \
+"for p in files:", \
+"    if p not in kept:", \
+"        print(\"pruning stale static asset:\", p.name)", \
+"        p.unlink()", \
+]))'
 COPY rootfs /
 RUN chmod a+x /etc/s6-overlay/s6-rc.d/huely/run
 LABEL \
   io.hass.name="Huely" \
   io.hass.description="Elegant light control for Home Assistant" \
   io.hass.type="app" \
-  io.hass.version="0.2.4" \
+  io.hass.version="0.2.5" \
   io.hass.arch="aarch64|amd64"
 EXPOSE 8099

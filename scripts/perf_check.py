@@ -11,11 +11,23 @@ that one check is skipped, everything else still runs.
 Generous thresholds on purpose: this catches regressions of kind
 (bundle doubling, payload bloat, lost batching), not noise.
 Exit code is non-zero when any check fails.
+
+Shipped-static bundle budget counts the initial load only:
+index.html plus the assets it references (and chunk filenames
+referenced inside those referenced JS files). Snapshot pushes
+cannot delete files, so superseded hashed bundles accumulate
+unreferenced in the remote huely/app/static; counting them would
+fail CI on bytes no browser ever loads. Unreferenced stale files
+are reported as a WARN (count and size) instead of failing, and
+the Dockerfile prunes them from the shipped image. The fresh
+frontend/dist build is clean by construction, so it is still
+counted in full.
 """
 import gzip
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -27,29 +39,95 @@ STATE_GZ_BUDGET = 4_000  # bytes, mock state gzip
 STATE_RENDER_BUDGET_MS = 50.0  # median mock refresh, generous
 
 results = []
+warnings = []
 
 
 def check(name, ok, detail):
     results.append((name, ok, detail))
 
 
-def bundle_gzip(directory):
-    files = [p for p in sorted(directory.rglob("*")) if p.is_file()]
-    total = sum(len(gzip.compress(p.read_bytes(), 9)) for p in files)
-    parts = ", ".join(
-        f"{p.name} {len(gzip.compress(p.read_bytes(), 9))} B" for p in files
-    )
+def gzip_size(path):
+    return len(gzip.compress(path.read_bytes(), 9))
+
+
+def bundle_gzip(directory, files=None):
+    if files is None:
+        files = [p for p in sorted(directory.rglob("*")) if p.is_file()]
+    total = sum(gzip_size(p) for p in files)
+    parts = ", ".join(f"{p.name} {gzip_size(p)} B" for p in files)
     return total, parts
+
+
+def referenced_files(directory):
+    """Initial load: index.html + assets it references, transitively.
+
+    Assets named inside a referenced JS file (lazy chunks) count
+    too. Returns (referenced, stale, missing) path lists.
+    """
+    index = directory / "index.html"
+    all_files = [p for p in sorted(directory.rglob("*")) if p.is_file()]
+    if not index.is_file():
+        return [], all_files, [index]
+    referenced = [index.resolve()]
+    missing = []
+    html = index.read_text(errors="ignore")
+    for ref in re.findall(r"""(?:src|href)\s*=\s*["']([^"']+)["']""", html):
+        ref = ref.split("?", 1)[0].split("#", 1)[0]
+        if not ref or "://" in ref or ref.startswith(("data:", "//")):
+            continue
+        path = (directory / ref.lstrip("./").lstrip("/")).resolve()
+        if path.is_file():
+            if path not in referenced:
+                referenced.append(path)
+        elif path not in missing:
+            missing.append(path)
+    # Chunk filenames referenced inside referenced JS, to a fixpoint.
+    changed = True
+    while changed:
+        changed = False
+        texts = [
+            p.read_text(errors="ignore")
+            for p in referenced
+            if p.suffix == ".js"
+        ]
+        for path in all_files:
+            if path not in referenced and any(
+                path.name in text for text in texts
+            ):
+                referenced.append(path)
+                changed = True
+    referenced = sorted(referenced)
+    stale = [p for p in all_files if p.resolve() not in referenced]
+    return referenced, stale, missing
 
 
 def check_bundles():
     static = ROOT / "huely/app/static"
-    total, parts = bundle_gzip(static)
-    check(
-        "bundle gzip (shipped static)",
-        total <= BUNDLE_BUDGET,
-        f"{total} B <= {BUNDLE_BUDGET} B ({parts})",
-    )
+    referenced, stale, missing = referenced_files(static)
+    total, parts = bundle_gzip(static, referenced)
+    if missing:
+        names = ", ".join(p.name for p in missing)
+        check(
+            "bundle gzip (shipped static)",
+            False,
+            f"index.html references missing file(s): {names}",
+        )
+    else:
+        check(
+            "bundle gzip (shipped static, referenced only)",
+            total <= BUNDLE_BUDGET,
+            f"{total} B <= {BUNDLE_BUDGET} B ({parts})",
+        )
+    if stale:
+        raw = sum(p.stat().st_size for p in stale)
+        gz = sum(gzip_size(p) for p in stale)
+        names = ", ".join(p.name for p in stale)
+        warnings.append(
+            f"stale unreferenced static file(s): {len(stale)} file(s), "
+            f"{raw} B raw / {gz} B gzip ({names}) -- not counted "
+            f"against the bundle budget (snapshot pushes cannot "
+            f"delete; the Dockerfile prunes them from the image)"
+        )
     dist = ROOT / "huely/frontend/dist"
     if dist.is_dir():
         total, parts = bundle_gzip(dist)
@@ -200,6 +278,8 @@ def main():
         label = "SKIP" if ok is None else "PASS" if ok else "FAIL"
         failed += ok is False
         print(f"{label}  {name}: {detail}")
+    for warning in warnings:
+        print(f"WARN  {warning}")
     print(f"\n{len(results) - failed}/{len(results)} checks ok"
           + (f", {failed} FAILED" if failed else ""))
     return 1 if failed else 0

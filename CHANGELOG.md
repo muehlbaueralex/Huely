@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.2.5
+
+- CI fix, no UI or behaviour change: snapshot pushes cannot delete
+  files, so superseded hashed bundles had accumulated unreferenced
+  in the remote `huely/app/static` (8 files, ~2 MB) and the
+  perf check counted them against the 100 kB gzip bundle budget,
+  failing CI on bytes no browser loads. The shipped-static check
+  in `scripts/perf_check.py` now counts the initial load only --
+  `index.html` plus referenced assets and chunks named inside
+  referenced JS -- and reports unreferenced stale files as a WARN
+  (count and size) instead of failing; the fresh `frontend/dist`
+  build is still counted in full. The Dockerfile prunes
+  unreferenced files under `app/static/assets` after `COPY app`,
+  so the shipped image is clean despite the repo bloat.
+  Measured: referenced bundle unchanged at 77,889 B gzip
+  (JS 74,406 B, CSS 2,745 B, index 738 B); a simulated 600,000 B
+  stale bundle now passes with a WARN instead of failing.
+
 ## 0.2.4
 
 - Performance learnings codified, no UI or behaviour change: new

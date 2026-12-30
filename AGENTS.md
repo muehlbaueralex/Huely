@@ -59,6 +59,19 @@ no emojis in the UI.
 - **Icon/logo are binary** (`huely/icon.png`, `huely/logo.png`):
   snapshot pushes carry UTF-8 text only, so binaries are uploaded
   manually by Alexander. Prepare the files locally and say so.
+- **Stale bundles accumulate remotely.** Snapshot pushes cannot
+  delete files, so superseded hashed bundles stay unreferenced in
+  the remote `huely/app/static/assets` even though the local copy
+  is clean (this failed CI in 0.2.4: 8 files / ~2 MB counted
+  against the bundle budget). Therefore the bundle budget in
+  `scripts/perf_check.py` counts the initial load only —
+  `index.html` plus referenced assets (and chunks named inside
+  referenced JS); unreferenced stale files print a WARN with
+  count/size and never fail the check. The `huely/Dockerfile`
+  prunes unreferenced files under `app/static/assets` after
+  `COPY app`, so the shipped image is clean despite repo bloat.
+  Do not "fix" a stale-file WARN by weakening the referenced-only
+  budget, and do not count stale bytes as a perf regression.
 - **Public repository — privacy is a hard rule.** No secrets, no
   tokens, no personal data, no real entity IDs, area names or
   household details in code, mock data, tests, docs or screenshots.
@@ -134,7 +147,8 @@ is not done.
 
 ### Wire and rendering budget
 
-- **Initial bundle < 100 kB gzip total** (index + JS + CSS).
+- **Initial bundle < 100 kB gzip total** (index + referenced
+  JS/CSS only; stale unreferenced bundles warn, see push limits).
   `scripts/perf_check.py` enforces it. Every new dependency must
   justify its wire size against this budget before it lands.
   Lesson (2026-12-29): Astryx contributed one Card but cost
